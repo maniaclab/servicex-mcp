@@ -34,7 +34,7 @@ from servicex_mcp.auth.factory import (
 )
 from servicex_mcp.auth.session_cache import SessionCache
 from servicex_mcp.observability import RequestLogMiddleware, ToolCallLogMiddleware
-from servicex_mcp.tools import datasets, info, submit, transforms
+from servicex_mcp.tools import datasets, info, structure, submit, transforms
 
 _STDIO_PREAMBLE = (
     "MCP server for ServiceX data delivery. "
@@ -69,7 +69,7 @@ def _make_stdio_mcp(
         middleware=[ToolCallLogMiddleware()],
     )
 
-    for _module in [info, transforms, datasets, submit]:
+    for _module in [info, transforms, datasets, submit, structure]:
         _module.register(mcp)
 
     return mcp
@@ -273,7 +273,7 @@ def _make_broker_http_mcp(
     )
 
     _register_healthz(mcp)
-    for _module in [info, transforms, datasets, submit]:
+    for _module in [info, transforms, datasets, submit, structure]:
         _module.register(mcp)
 
     return mcp
@@ -338,7 +338,7 @@ def _make_http_mcp(
 
     register_bridge_routes(mcp, provider)
     _register_healthz(mcp)
-    for _module in [info, transforms, datasets, submit]:
+    for _module in [info, transforms, datasets, submit, structure]:
         _module.register(mcp)
 
     return mcp, provider

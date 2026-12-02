@@ -73,6 +73,7 @@ class TestMakeStdioMcp:
             "servicex_get_dataset",
             "servicex_delete_dataset",
             "servicex_submit_query",
+            "servicex_get_structure",
         }
 
     def test_does_not_construct_client_at_build_time(self) -> None:
@@ -176,6 +177,7 @@ class TestStdioAppOverTheWire:
             "servicex_get_dataset",
             "servicex_delete_dataset",
             "servicex_submit_query",
+            "servicex_get_structure",
         }
         for tool in tools.values():
             assert tool["outputSchema"] is not None
