@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from servicex.dataset_identifier import FileListDataset, RucioDatasetIdentifier
 from servicex.models import ResultFormat, Status
@@ -70,6 +71,28 @@ def submitted_query(mock_servicex_client: MagicMock) -> MagicMock:
     query.servicex.submit_transform = AsyncMock(return_value="req-123")
     mock_servicex_client.generic_query.return_value = query
     return query
+
+
+class TestServicexGetStructureSchema:
+    def _properties(self) -> dict[str, Any]:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = mcp._tool_manager.list_tools()
+        properties: dict[str, Any] = tool.parameters["properties"]
+        return properties
+
+    def test_every_argument_has_a_description(self) -> None:
+        for name, prop in self._properties().items():
+            assert prop.get("description"), name
+
+    @pytest.mark.parametrize("name", ["timeout_seconds", "limit"])
+    def test_bounded_arguments_have_min_and_max_in_the_schema(self, name: str) -> None:
+        prop = self._properties()[name]
+        assert "minimum" in prop
+        assert "maximum" in prop
+
+    def test_offset_has_a_minimum_in_the_schema(self) -> None:
+        assert self._properties()["offset"]["minimum"] == 0
 
 
 class TestFlattenStructure:
@@ -357,14 +380,17 @@ class TestServicexGetStructure:
     )
     async def test_rejects_out_of_range_bounds(
         self,
-        registered_tools: dict[str, ToolFn],
-        mock_ctx: MagicMock,
         mock_servicex_client: MagicMock,
         kwargs: dict[str, int],
     ) -> None:
-        result = await registered_tools["servicex_get_structure"](
-            request_id="req-1", **kwargs, ctx=mock_ctx
-        )
+        # Go through the SDK's call path: calling `tool.fn` directly would
+        # skip the schema validation that enforces these bounds.
+        mcp = MCPServer("test")
+        register(mcp)
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "servicex_get_structure", {"request_id": "req-1", **kwargs}
+            )
         assert result.is_error is True
         mock_servicex_client.get_transform_status_async.assert_not_called()
 

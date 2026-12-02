@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer  # noqa: TC002
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from servicex.dataset_identifier import FileListDataset
 from servicex.minio_adapter import MinioAdapter
 from servicex.models import ResultFormat, Status
@@ -118,16 +118,6 @@ def _error(text: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
-def _bounds_error(timeout_seconds: int, limit: int, offset: int) -> str | None:
-    if not 0 <= timeout_seconds <= _MAX_TIMEOUT_SECONDS:
-        return f"timeout_seconds must be between 0 and {_MAX_TIMEOUT_SECONDS}."
-    if not 1 <= limit <= _MAX_LIMIT:
-        return f"limit must be between 1 and {_MAX_LIMIT}."
-    if offset < 0:
-        return "offset must be 0 or greater."
-    return None
-
-
 def register(mcp: MCPServer) -> None:
     """Register the dataset-structure tool with the MCP server."""
 
@@ -141,13 +131,71 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_get_structure(
-        dataset: str | None = None,
-        dataset_kind: DatasetKind = "rucio",
-        request_id: str | None = None,
-        timeout_seconds: int = 60,
-        filter_branch: str = "",
-        limit: int = 200,
-        offset: int = 0,
+        dataset: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Dataset to inspect, interpreted per `dataset_kind` as in "
+                    "`servicex_submit_query`. Starts a new inspection; omit "
+                    "when passing `request_id`."
+                )
+            ),
+        ] = None,
+        dataset_kind: Annotated[
+            DatasetKind,
+            Field(
+                description=(
+                    "How to interpret `dataset`: 'rucio' (default) or "
+                    "'file_list'. For 'file_list' only the first file is read."
+                )
+            ),
+        ] = "rucio",
+        request_id: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Transform request id from an earlier call, to resume one "
+                    "that timed out or to page through its branches without "
+                    "starting a new transform. Omit when passing `dataset`."
+                )
+            ),
+        ] = None,
+        timeout_seconds: Annotated[
+            int,
+            Field(
+                description=(
+                    "Seconds to wait for the transform. If it is not finished "
+                    "by then, the result has `complete=false` and the "
+                    "`request_id` to pass back later."
+                ),
+                ge=0,
+                le=_MAX_TIMEOUT_SECONDS,
+            ),
+        ] = 60,
+        filter_branch: Annotated[
+            str,
+            Field(
+                description=(
+                    "Keep only branches whose name contains this substring "
+                    '(e.g. "Electrons"). Empty keeps all branches.'
+                )
+            ),
+        ] = "",
+        limit: Annotated[
+            int,
+            Field(
+                description="Maximum number of branches to return per page.",
+                ge=1,
+                le=_MAX_LIMIT,
+            ),
+        ] = 200,
+        offset: Annotated[
+            int,
+            Field(
+                description="Number of branches to skip, for paging.",
+                ge=0,
+            ),
+        ] = 0,
         *,
         ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexGetStructureResult]:
@@ -163,19 +211,9 @@ def register(mcp: MCPServer) -> None:
         - `request_id` to resume an earlier call that timed out, or to page
           through its branches, without starting a new transform.
 
-        `timeout_seconds` (0-300, default 60) is how long to wait for the
-        transform. If it is not finished by then, the result has
-        `complete=false` and the `request_id` to pass back later.
-
-        `filter_branch` keeps only branches whose name contains that
-        substring (e.g. "Electrons"). Branches are paged with `limit`
-        (1-1000, default 200) and `offset`; `type` is uproot's
-        interpretation of the branch, e.g. "AsJagged(AsDtype('>f4'))" for a
-        per-event list of float32.
+        Each branch's `type` is uproot's interpretation of it, e.g.
+        "AsJagged(AsDtype('>f4'))" for a per-event list of float32.
         """
-        bounds_error = _bounds_error(timeout_seconds, limit, offset)
-        if bounds_error:
-            return _error(f"Error: {bounds_error}")
         if (dataset is None) == (request_id is None):
             return _error(
                 "Error: pass exactly one of `dataset` (to start a new "
