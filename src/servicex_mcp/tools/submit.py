@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer  # noqa: TC002
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from servicex.dataset_identifier import (
     CERNOpenDataDatasetIdentifier,
     DataSetIdentifier,
@@ -65,30 +65,70 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_submit_query(
-        dataset: str,
-        dataset_kind: DatasetKind,
-        query: str,
-        codegen: str,
-        title: str = "ServiceX MCP Query",
-        result_format: ResultFormatName = "parquet",
-        num_files: int | None = None,
+        dataset: Annotated[
+            str,
+            Field(
+                description=(
+                    "Dataset to query; interpreted according to `dataset_kind`. "
+                    'For "rucio": a Rucio DID, e.g. '
+                    '"mc20_13TeV:mc20_13TeV.700320.deriv.DAOD_PHYS". '
+                    'For "file_list": a comma-separated list of XRootD file URIs, '
+                    'e.g. "root://host//a.root,root://host//b.root". '
+                    'For "xrootd": an XRootD wildcard pattern, e.g. '
+                    '"root://host//data/*.root". '
+                    'For "cernopendata": a CERN Open Data numeric dataset ID, '
+                    'e.g. "1507".'
+                )
+            ),
+        ],
+        dataset_kind: Annotated[
+            DatasetKind,
+            Field(description="How to interpret `dataset`."),
+        ],
+        query: Annotated[
+            str,
+            Field(
+                description=(
+                    "Raw query string for the chosen `codegen`, e.g. a func_adl "
+                    "selection string or a JSON uproot-raw spec."
+                )
+            ),
+        ],
+        codegen: Annotated[
+            str,
+            Field(
+                description=(
+                    "Name of the code generator that translates `query`, e.g. "
+                    '"atlasr22". Use `servicex_list_code_generators` to see '
+                    "valid names."
+                )
+            ),
+        ],
+        title: Annotated[
+            str,
+            Field(description="Human-readable title for the transform request."),
+        ] = "ServiceX MCP Query",
+        result_format: Annotated[
+            ResultFormatName,
+            Field(description="Output file format of the transform results."),
+        ] = "parquet",
+        num_files: Annotated[
+            int | None,
+            Field(
+                description=(
+                    "Maximum number of files to process, e.g. 1 for a quick "
+                    "test. Applies to the rucio, xrootd and cernopendata kinds "
+                    "(ignored for file_list). Omit to process all files."
+                )
+            ),
+        ] = None,
         *,
         ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexSubmitQueryResult]:
         """Submit a new transform request against a dataset.
 
-        `dataset_kind` selects how `dataset` is interpreted:
-        - "rucio": a Rucio DID, e.g. "mc20_13TeV:mc20_13TeV.700320.deriv.DAOD_PHYS"
-        - "file_list": a comma-separated list of XRootD file URIs
-        - "xrootd": an XRootD wildcard pattern
-        - "cernopendata": a CERN Open Data numeric dataset ID
-
-        `query` is the raw query string for the chosen `codegen` (e.g. a
-        func_adl selection string, or a JSON uproot-raw spec). Use
-        `servicex_list_code_generators` to see valid codegen names first.
-
-        `result_format` is one of "parquet" (default), "root-file", or
-        "root-rntuple".
+        Use `servicex_list_code_generators` to see valid `codegen` names
+        first.
 
         Returns the transform's request_id immediately — submission does
         not wait for the transform to finish. Poll progress with

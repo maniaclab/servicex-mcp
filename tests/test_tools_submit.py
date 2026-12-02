@@ -168,3 +168,16 @@ class TestServicexSubmitQuery:
         )
         assert tool_text(result).startswith("Error:")
         assert result.is_error is True
+
+
+class TestServicexSubmitQuerySchema:
+    def test_every_argument_has_a_description(self) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = mcp._tool_manager.list_tools()
+        properties = tool.parameters["properties"]
+        assert properties
+        missing = [
+            name for name, prop in properties.items() if not prop.get("description")
+        ]
+        assert missing == []
