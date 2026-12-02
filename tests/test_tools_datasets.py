@@ -251,3 +251,14 @@ class TestServicexDeleteDataset:
         assert text.startswith("Error:")
         assert "not found" in text.lower()
         assert result.is_error is True
+
+
+class TestInputSchemaDescriptions:
+    def test_every_argument_has_a_description(self) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        tools = mcp._tool_manager.list_tools()
+        assert tools
+        for tool in tools:
+            for name, prop in tool.parameters["properties"].items():
+                assert prop.get("description"), f"{tool.name}.{name}"
