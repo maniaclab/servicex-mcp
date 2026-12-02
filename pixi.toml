@@ -33,6 +33,7 @@ pydantic = ">=2.11"
 starlette = ">=0.27"
 uvicorn = ">=0.31.1"
 af-credentials = ">=0.3.1"
+servicex-analysis-utils = ">=1.2.3"
 
 [feature.py311.dependencies]
 python = "<3.12,>=3.11"
