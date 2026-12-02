@@ -1,0 +1,291 @@
+"""Tool for inspecting the file structure (trees, branches, types) of a dataset."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+from typing import TYPE_CHECKING, Annotated, Any
+
+from mcp.server.mcpserver import Context, MCPServer  # noqa: TC002
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel
+from servicex.dataset_identifier import FileListDataset
+from servicex.minio_adapter import MinioAdapter
+from servicex.models import ResultFormat, Status
+from servicex.python_dataset import PythonFunction
+from servicex_analysis_utils.file_peeking import open_delivered_file, run_query
+
+from servicex_mcp.tools._helpers import (
+    build_hints,
+    check_write_allowed,
+    classify_error,
+    format_dict,
+    format_list,
+    get_servicex_client,
+    paginate_iter,
+)
+from servicex_mcp.tools.submit import DatasetKind, _build_dataset_identifier
+
+if TYPE_CHECKING:
+    from servicex.models import TransformStatus
+    from servicex.servicex_client import ServiceXClient
+
+_POLL_INTERVAL_SECONDS = 5.0
+_MAX_TIMEOUT_SECONDS = 300
+_MAX_LIMIT = 1000
+_FAILED_STATUSES = frozenset({Status.fatal, Status.canceled, Status.bad_dataset})
+_DONE_STATUSES = _FAILED_STATUSES | {Status.complete}
+# run_query stores the file's FileMetaData as a pseudo-tree of key -> value
+# strings alongside the real trees; it is reported separately, not as branches.
+_FILE_METADATA_KEY = "FileMetaData"
+
+
+class BranchInfo(BaseModel):
+    """One branch of one tree, with its uproot interpretation."""
+
+    tree: str
+    branch: str
+    type: str
+
+
+class ServicexGetStructureResult(BaseModel):
+    """Structured result of ``servicex_get_structure``."""
+
+    request_id: str
+    status: str
+    complete: bool
+    file_metadata: dict[str, str]
+    trees: list[str]
+    branches: list[BranchInfo]
+    offset: int
+    limit: int
+    truncated: bool
+
+
+def _flatten_structure(
+    structure: dict[str, dict[str, str]], filter_branch: str
+) -> list[dict[str, str]]:
+    """Flatten run_query's ``{tree: {branch: type}}`` into one row per branch."""
+    return [
+        {"tree": tree, "branch": branch, "type": dtype}
+        for tree, branches in structure.items()
+        if tree != _FILE_METADATA_KEY
+        for branch, dtype in branches.items()
+        if filter_branch in branch
+    ]
+
+
+async def _fetch_structure_json(status: TransformStatus) -> str:
+    """Download the transform's single output file and return run_query's JSON."""
+    minio = MinioAdapter.for_transform(status)
+    files = await minio.list_bucket()
+    if not files:
+        msg = f"Transform {status.request_id} completed with no output files"
+        raise RuntimeError(msg)
+    with tempfile.TemporaryDirectory() as local_dir:
+        path = await minio.download_file(
+            files[0].filename, local_dir, shorten_filename=True
+        )
+        # uproot file reads are blocking; keep them off the event loop.
+        structure_json: str | None = await asyncio.to_thread(
+            open_delivered_file, status.request_id, [str(path)]
+        )
+    if structure_json is None:
+        msg = (
+            f"ServiceX could not read the structure from transform "
+            f"{status.request_id}'s output file"
+        )
+        raise RuntimeError(msg)
+    return structure_json
+
+
+async def _wait_for_transform(
+    client: ServiceXClient, request_id: str, timeout_seconds: int
+) -> TransformStatus:
+    """Poll until the transform finishes or ``timeout_seconds`` elapses."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while True:
+        status: TransformStatus = await client.get_transform_status_async(request_id)
+        remaining = deadline - loop.time()
+        if status.status in _DONE_STATUSES or remaining <= 0:
+            return status
+        await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _error(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
+def _bounds_error(timeout_seconds: int, limit: int, offset: int) -> str | None:
+    if not 0 <= timeout_seconds <= _MAX_TIMEOUT_SECONDS:
+        return f"timeout_seconds must be between 0 and {_MAX_TIMEOUT_SECONDS}."
+    if not 1 <= limit <= _MAX_LIMIT:
+        return f"limit must be between 1 and {_MAX_LIMIT}."
+    if offset < 0:
+        return "offset must be 0 or greater."
+    return None
+
+
+def register(mcp: MCPServer) -> None:
+    """Register the dataset-structure tool with the MCP server."""
+
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            title="Get dataset file structure",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        )
+    )
+    async def servicex_get_structure(
+        dataset: str | None = None,
+        dataset_kind: DatasetKind = "rucio",
+        request_id: str | None = None,
+        timeout_seconds: int = 60,
+        filter_branch: str = "",
+        limit: int = 200,
+        offset: int = 0,
+        *,
+        ctx: Context[Any, Any],
+    ) -> Annotated[CallToolResult, ServicexGetStructureResult]:
+        """Get the trees, branches and branch types in one file of a dataset.
+
+        Use this before writing a `servicex_submit_query` query, to learn the
+        dataset's real branch names and types. It runs a small transform with
+        the `python` codegen over 1 file of the dataset and waits for it.
+
+        Pass exactly one of:
+        - `dataset` (with `dataset_kind`, as in `servicex_submit_query`) to
+          start a new inspection. For "file_list" only the first file is read.
+        - `request_id` to resume an earlier call that timed out, or to page
+          through its branches, without starting a new transform.
+
+        `timeout_seconds` (0-300, default 60) is how long to wait for the
+        transform. If it is not finished by then, the result has
+        `complete=false` and the `request_id` to pass back later.
+
+        `filter_branch` keeps only branches whose name contains that
+        substring (e.g. "Electrons"). Branches are paged with `limit`
+        (1-1000, default 200) and `offset`; `type` is uproot's
+        interpretation of the branch, e.g. "AsJagged(AsDtype('>f4'))" for a
+        per-event list of float32.
+        """
+        bounds_error = _bounds_error(timeout_seconds, limit, offset)
+        if bounds_error:
+            return _error(f"Error: {bounds_error}")
+        if (dataset is None) == (request_id is None):
+            return _error(
+                "Error: pass exactly one of `dataset` (to start a new "
+                "inspection) or `request_id` (to resume one)."
+            )
+
+        try:
+            client = get_servicex_client(ctx)
+            if request_id is None:
+                write_error = check_write_allowed(ctx.request_context.lifespan_context)
+                if write_error:
+                    return write_error
+                assert dataset is not None  # narrowed by the exactly-one check
+                dsid = _build_dataset_identifier(dataset, dataset_kind, num_files=1)
+                if isinstance(dsid, FileListDataset):
+                    # num_files does not apply to a file list; cap the
+                    # upstream work at one file here instead.
+                    dsid.files = dsid.files[:1]
+                # generic_query only builds a Query object (no I/O).
+                q = client.generic_query(
+                    dataset_identifier=dsid,
+                    query=PythonFunction().with_uproot_function(run_query),
+                    title="servicex-mcp get_structure",
+                    result_format=ResultFormat.root_ttree,
+                )
+                request_id = await q.servicex.submit_transform(q.transform_request)
+            status = await _wait_for_transform(client, request_id, timeout_seconds)
+        except Exception as exc:  # noqa: BLE001
+            return classify_error(exc)
+
+        if status.status in _FAILED_STATUSES:
+            return _error(
+                f"Error: structure transform {request_id} ended with status "
+                f"{status.status.value!r}.\n\n**Recovery:** Check the transform "
+                f"log at {status.log_url} and confirm the dataset name with "
+                "Rucio; use `servicex_list_code_generators` to confirm the "
+                "`python` codegen is deployed."
+            )
+
+        if status.status != Status.complete:
+            text = (
+                f"Structure transform is still {status.status.value} "
+                f"({status.files_completed}/{status.files} files)."
+                + build_hints(
+                    [
+                        (
+                            f"Call `servicex_get_structure` with "
+                            f"request_id={request_id!r} to resume waiting"
+                        ),
+                    ]
+                )
+            )
+            pending = ServicexGetStructureResult(
+                request_id=request_id,
+                status=status.status.value,
+                complete=False,
+                file_metadata={},
+                trees=[],
+                branches=[],
+                offset=offset,
+                limit=limit,
+                truncated=False,
+            )
+            return CallToolResult(
+                content=[TextContent(type="text", text=text)],
+                structured_content=pending.model_dump(mode="json"),
+            )
+
+        try:
+            structure: dict[str, dict[str, str]] = json.loads(
+                await _fetch_structure_json(status)
+            )
+        except Exception as exc:  # noqa: BLE001
+            return classify_error(exc)
+
+        file_metadata = structure.get(_FILE_METADATA_KEY, {})
+        trees = [t for t in structure if t != _FILE_METADATA_KEY]
+        rows, footer = paginate_iter(
+            iter(_flatten_structure(structure, filter_branch)), limit, offset
+        )
+
+        sections = [f"**request_id:** {request_id}"]
+        if file_metadata:
+            sections.append("**File metadata:**\n" + format_dict(file_metadata))
+        sections.append(f"**Trees:** {', '.join(trees) or '(none)'}")
+        if rows:
+            sections.append("**Branches:**\n" + format_list(rows))
+        else:
+            sections.append(
+                f"No branches match filter_branch={filter_branch!r} at "
+                f"offset={offset}. Try a shorter filter or offset=0."
+            )
+        hints = build_hints(
+            [
+                "Use `servicex_submit_query` with these branch names to fetch data",
+            ]
+        )
+        text = "\n\n".join(sections) + footer + hints
+        payload = ServicexGetStructureResult(
+            request_id=request_id,
+            status=status.status.value,
+            complete=True,
+            file_metadata=file_metadata,
+            trees=trees,
+            branches=[BranchInfo(**row) for row in rows],
+            offset=offset,
+            limit=limit,
+            truncated=bool(footer),
+        )
+        return CallToolResult(
+            content=[TextContent(type="text", text=text)],
+            structured_content=payload.model_dump(mode="json"),
+        )

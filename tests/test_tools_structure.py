@@ -1,0 +1,387 @@
+"""Tests for servicex_get_structure."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from mcp.server.mcpserver import MCPServer
+from servicex.dataset_identifier import FileListDataset, RucioDatasetIdentifier
+from servicex.models import ResultFormat, Status
+from servicex.python_dataset import PythonFunction
+
+from servicex_mcp.tools import structure
+from servicex_mcp.tools.structure import _flatten_structure, register
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from mcp.types import CallToolResult
+
+    ToolFn = Callable[..., Awaitable[CallToolResult]]
+
+_STRUCTURE: dict[str, dict[str, str]] = {
+    "FileMetaData": {"dataType": "StreamDAOD_PHYS"},
+    "CollectionTree": {
+        "EventInfoAuxDyn.runNumber": "AsDtype('>u4')",
+        "AnalysisElectronsAuxDyn.pt": "AsJagged(AsDtype('>f4'), header_bytes=10)",
+        "AnalysisMuonsAuxDyn.pt": "AsJagged(AsDtype('>f4'), header_bytes=10)",
+    },
+    "MetaData": {"FileMetaDataAuxDyn.dataType": "AsStrings()"},
+}
+
+
+def _status(value: Status, **kwargs: Any) -> MagicMock:
+    status = MagicMock()
+    status.request_id = kwargs.get("request_id", "req-123")
+    status.status = value
+    status.files = kwargs.get("files", 1)
+    status.files_completed = kwargs.get("files_completed", 0)
+    status.files_failed = kwargs.get("files_failed", 0)
+    status.log_url = kwargs.get("log_url")
+    return status
+
+
+@pytest.fixture
+def registered_tools() -> dict[str, ToolFn]:
+    mcp = MCPServer("test")
+    register(mcp)
+    return {tool.name: tool.fn for tool in mcp._tool_manager.list_tools()}
+
+
+@pytest.fixture(autouse=True)
+def no_poll_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(structure, "_POLL_INTERVAL_SECONDS", 0.0)
+
+
+@pytest.fixture
+def fetch_structure(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """Replace the MinIO download + ROOT read with a canned structure JSON."""
+    fetch = AsyncMock(return_value=json.dumps(_STRUCTURE))
+    monkeypatch.setattr(structure, "_fetch_structure_json", fetch)
+    return fetch
+
+
+@pytest.fixture
+def submitted_query(mock_servicex_client: MagicMock) -> MagicMock:
+    query = MagicMock()
+    query.servicex.submit_transform = AsyncMock(return_value="req-123")
+    mock_servicex_client.generic_query.return_value = query
+    return query
+
+
+class TestFlattenStructure:
+    def test_rows_skip_file_metadata(self) -> None:
+        rows = _flatten_structure(_STRUCTURE, filter_branch="")
+        assert {"tree": "MetaData", "branch": "FileMetaDataAuxDyn.dataType"} in [
+            {"tree": r["tree"], "branch": r["branch"]} for r in rows
+        ]
+        assert all(r["tree"] != "FileMetaData" for r in rows)
+        assert len(rows) == 4
+
+    def test_filter_branch_is_a_substring_match(self) -> None:
+        rows = _flatten_structure(_STRUCTURE, filter_branch="pt")
+        assert [r["branch"] for r in rows] == [
+            "AnalysisElectronsAuxDyn.pt",
+            "AnalysisMuonsAuxDyn.pt",
+        ]
+
+
+class TestFetchStructureJson:
+    async def test_downloads_first_result_file_and_reads_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        minio = MagicMock()
+        result_file = MagicMock()
+        result_file.filename = "out.root"
+        minio.list_bucket = AsyncMock(return_value=[result_file])
+        minio.download_file = AsyncMock(side_effect=lambda _name, d, **_: f"{d}/x")
+        adapter_cls = MagicMock()
+        adapter_cls.for_transform.return_value = minio
+        monkeypatch.setattr(structure, "MinioAdapter", adapter_cls)
+        opened: list[Any] = []
+
+        def _open(sample: str, paths: list[str]) -> str:
+            opened.append((sample, paths))
+            return "{}"
+
+        monkeypatch.setattr(structure, "open_delivered_file", _open)
+
+        out = await structure._fetch_structure_json(_status(Status.complete))
+        assert out == "{}"
+        assert minio.download_file.await_args.args[0] == "out.root"
+        assert opened[0][0] == "req-123"
+
+    async def test_no_output_files_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        minio = MagicMock()
+        minio.list_bucket = AsyncMock(return_value=[])
+        adapter_cls = MagicMock()
+        adapter_cls.for_transform.return_value = minio
+        monkeypatch.setattr(structure, "MinioAdapter", adapter_cls)
+        with pytest.raises(RuntimeError, match="no output files"):
+            await structure._fetch_structure_json(_status(Status.complete))
+
+    async def test_unreadable_output_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        minio = MagicMock()
+        result_file = MagicMock()
+        result_file.filename = "out.root"
+        minio.list_bucket = AsyncMock(return_value=[result_file])
+        minio.download_file = AsyncMock(return_value="/nowhere/x")
+        adapter_cls = MagicMock()
+        adapter_cls.for_transform.return_value = minio
+        monkeypatch.setattr(structure, "MinioAdapter", adapter_cls)
+        # open_delivered_file logs and returns None rather than raising
+        monkeypatch.setattr(structure, "open_delivered_file", lambda *_: None)
+        with pytest.raises(RuntimeError, match="could not read"):
+            await structure._fetch_structure_json(_status(Status.complete))
+
+
+class TestServicexGetStructure:
+    async def test_submits_one_file_python_transform_and_returns_structure(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,
+        fetch_structure: AsyncMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=[_status(Status.running), _status(Status.complete)]
+        )
+        result = await registered_tools["servicex_get_structure"](
+            dataset="mc20_13TeV:mc20_13TeV.700320.deriv.DAOD_PHYS", ctx=mock_ctx
+        )
+
+        assert result.is_error is not True
+        kwargs = mock_servicex_client.generic_query.call_args.kwargs
+        dsid = kwargs["dataset_identifier"]
+        assert isinstance(dsid, RucioDatasetIdentifier)
+        assert dsid.num_files == 1
+        assert isinstance(kwargs["query"], PythonFunction)
+        assert kwargs["result_format"] == ResultFormat.root_ttree
+        submitted_query.servicex.submit_transform.assert_awaited_once()
+        fetch_structure.assert_awaited_once()
+
+        text = tool_text(result)
+        assert "CollectionTree" in text
+        assert "AnalysisElectronsAuxDyn.pt" in text
+        assert "StreamDAOD_PHYS" in text
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["request_id"] == "req-123"
+        assert payload["status"] == "Complete"
+        assert payload["complete"] is True
+        assert payload["file_metadata"] == {"dataType": "StreamDAOD_PHYS"}
+        assert payload["trees"] == ["CollectionTree", "MetaData"]
+        assert len(payload["branches"]) == 4
+        assert payload["truncated"] is False
+
+    async def test_file_list_is_trimmed_to_one_file(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,  # noqa: ARG002
+        fetch_structure: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        await registered_tools["servicex_get_structure"](
+            dataset="root://a.root, root://b.root",
+            dataset_kind="file_list",
+            ctx=mock_ctx,
+        )
+        dsid = mock_servicex_client.generic_query.call_args.kwargs["dataset_identifier"]
+        assert isinstance(dsid, FileListDataset)
+        assert dsid.files == ["root://a.root"]
+
+    async def test_timeout_returns_request_id_to_resume(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,  # noqa: ARG002
+        fetch_structure: AsyncMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.running)
+        )
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", timeout_seconds=0, ctx=mock_ctx
+        )
+        assert result.is_error is not True
+        fetch_structure.assert_not_awaited()
+        text = tool_text(result)
+        assert "request_id='req-123'" in text
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["complete"] is False
+        assert payload["status"] == "Running"
+        assert payload["branches"] == []
+
+    async def test_resume_with_request_id_does_not_resubmit(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx_readonly: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,
+    ) -> None:
+        # Resuming only reads a transform's status and output, so it is
+        # allowed in read-only mode.
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete, request_id="req-9")
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-9", ctx=mock_ctx_readonly
+        )
+        assert result.is_error is not True
+        mock_servicex_client.generic_query.assert_not_called()
+        mock_servicex_client.get_transform_status_async.assert_awaited_with("req-9")
+        fetch_structure.assert_awaited_once()
+
+    async def test_paginates_branches(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,  # noqa: ARG002
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        fn = registered_tools["servicex_get_structure"]
+        first = await fn(request_id="req-123", limit=2, ctx=mock_ctx)
+        assert first.structured_content is not None
+        assert first.structured_content["truncated"] is True
+        assert len(first.structured_content["branches"]) == 2
+        assert "offset=2" in tool_text(first)
+
+        second = await fn(request_id="req-123", limit=2, offset=2, ctx=mock_ctx)
+        assert second.structured_content is not None
+        assert second.structured_content["truncated"] is False
+        assert len(second.structured_content["branches"]) == 2
+
+    async def test_filter_branch_applies(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", filter_branch="Muons", ctx=mock_ctx
+        )
+        assert result.structured_content is not None
+        assert [b["branch"] for b in result.structured_content["branches"]] == [
+            "AnalysisMuonsAuxDyn.pt"
+        ]
+
+    @pytest.mark.parametrize("value", [Status.fatal, Status.canceled])
+    async def test_failed_transform_is_an_error(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,
+        tool_text: Callable[[CallToolResult], str],
+        value: Status,
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(value, log_url="https://logs/req-123")
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        fetch_structure.assert_not_awaited()
+        text = tool_text(result)
+        assert value.value in text
+        assert "https://logs/req-123" in text
+
+    async def test_read_only_mode_blocks_new_submission(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx_readonly: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", ctx=mock_ctx_readonly
+        )
+        assert result.is_error is True
+        assert "read-only" in tool_text(result).lower()
+        mock_servicex_client.generic_query.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"dataset": "ns:name", "request_id": "req-1"},
+        ],
+    )
+    async def test_requires_exactly_one_of_dataset_or_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+        kwargs: dict[str, str],
+    ) -> None:
+        result = await registered_tools["servicex_get_structure"](
+            **kwargs, ctx=mock_ctx
+        )
+        assert result.is_error is True
+        assert "exactly one" in tool_text(result)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"timeout_seconds": -1},
+            {"timeout_seconds": 10_000},
+            {"limit": 0},
+            {"limit": 10_000},
+            {"offset": -1},
+        ],
+    )
+    async def test_rejects_out_of_range_bounds(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        kwargs: dict[str, int],
+    ) -> None:
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-1", **kwargs, ctx=mock_ctx
+        )
+        assert result.is_error is True
+        mock_servicex_client.get_transform_status_async.assert_not_called()
+
+    async def test_submit_failure_is_classified(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        query = MagicMock()
+        query.servicex.submit_transform = AsyncMock(
+            side_effect=ValueError("Invalid transform request: no python codegen")
+        )
+        mock_servicex_client.generic_query.return_value = query
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        assert "Recovery" in tool_text(result)

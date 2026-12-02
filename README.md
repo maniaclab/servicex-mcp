@@ -45,6 +45,7 @@ rotation. A successful probe writes no access-log line; a failing one does.
 | `servicex_list_transforms`      | List transforms you have submitted, with status and completion counts | read-only   |
 | `servicex_get_transform_status` | Get the full status of one transform by its request ID                | read-only   |
 | `servicex_submit_query`         | Submit a new transform (query) request against a dataset              | write       |
+| `servicex_get_structure`        | Run a 1-file transform and return the trees, branches and their types | write       |
 | `servicex_cancel_transform`     | Cancel a running transform by its request ID                          | destructive |
 | `servicex_delete_transform`     | Delete a transform record (and its cache entry) by request ID         | destructive |
 | `servicex_delete_dataset`       | Delete a cached dataset record by its dataset ID                      | destructive |
@@ -52,9 +53,14 @@ rotation. A successful probe writes no access-log line; a failing one does.
 The six read-only tools query the external ServiceX server
 (`read_only_hint=true`, `open_world_hint=true` in their MCP tool annotations).
 `servicex_submit_query` mutates ServiceX state but never deletes anything
-(`read_only_hint=false`). The three destructive tools
-(`servicex_cancel_transform`, `servicex_delete_transform`,
+(`read_only_hint=false`). `servicex_get_structure` submits a small `python`
+codegen transform over 1 file of a dataset and waits up to `timeout_seconds` for
+it, so an assistant can learn branch names before writing a query; if it is not
+done in time, calling again with the returned `request_id` resumes without
+resubmitting (`read_only_hint=false`, `destructive_hint=false`). The three
+destructive tools (`servicex_cancel_transform`, `servicex_delete_transform`,
 `servicex_delete_dataset`) act on real running/finished transforms and cached
 dataset records and cannot be undone (`read_only_hint=false`,
-`destructive_hint=true`). All four write/destructive tools are disabled when the
-server is started with `--read-only`.
+`destructive_hint=true`). All five write/destructive tools are disabled when the
+server is started with `--read-only` (resuming `servicex_get_structure` by
+`request_id` only reads, and stays allowed).
