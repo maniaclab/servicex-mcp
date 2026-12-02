@@ -145,8 +145,10 @@ def register(mcp: MCPServer) -> None:
             DatasetKind,
             Field(
                 description=(
-                    "How to interpret `dataset`: 'rucio' (default) or "
-                    "'file_list'. For 'file_list' only the first file is read."
+                    "How to interpret `dataset`: 'rucio' (default), "
+                    "'file_list', 'xrootd' or 'cernopendata', as in "
+                    "`servicex_submit_query`. For 'file_list' only the first "
+                    "file is read."
                 )
             ),
         ] = "rucio",

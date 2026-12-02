@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,6 +15,7 @@ from servicex.python_dataset import PythonFunction
 
 from servicex_mcp.tools import structure
 from servicex_mcp.tools.structure import _flatten_structure, register
+from servicex_mcp.tools.submit import DatasetKind
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -93,6 +94,11 @@ class TestServicexGetStructureSchema:
 
     def test_offset_has_a_minimum_in_the_schema(self) -> None:
         assert self._properties()["offset"]["minimum"] == 0
+
+    def test_dataset_kind_description_names_every_kind(self) -> None:
+        prop = self._properties()["dataset_kind"]
+        for kind in get_args(DatasetKind):
+            assert kind in prop["description"], kind
 
 
 class TestFlattenStructure:
