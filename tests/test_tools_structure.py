@@ -333,7 +333,9 @@ class TestServicexGetStructure:
             "AnalysisMuonsAuxDyn.pt"
         ]
 
-    @pytest.mark.parametrize("value", [Status.fatal, Status.canceled])
+    @pytest.mark.parametrize(
+        "value", [Status.fatal, Status.canceled, Status.bad_dataset]
+    )
     async def test_failed_transform_is_an_error(
         self,
         registered_tools: dict[str, ToolFn],
@@ -354,6 +356,26 @@ class TestServicexGetStructure:
         text = tool_text(result)
         assert value.value in text
         assert "https://logs/req-123" in text
+
+    async def test_bad_dataset_names_the_dataset_lookup_not_the_codegen(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        # ServiceX's Rucio DID finder rejects a container with any file
+        # lacking a replica (an open container), even when 1 file is asked for.
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.bad_dataset, files=0)
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", ctx=mock_ctx
+        )
+        text = tool_text(result)
+        assert "codegen" not in text
+        assert "complete dataset" in text
+        assert "child dataset" in text
 
     async def test_read_only_mode_blocks_new_submission(
         self,
