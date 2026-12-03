@@ -11,7 +11,7 @@ from mcp.server.mcpserver import Context, MCPServer  # noqa: TC002
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 from servicex.dataset_identifier import FileListDataset
-from servicex.minio_adapter import MinioAdapter
+from servicex.download_adapter import get_download_adapter
 from servicex.models import ResultFormat, Status
 from servicex.python_dataset import PythonFunction
 from servicex_analysis_utils.file_peeking import open_delivered_file, run_query
@@ -29,6 +29,7 @@ from servicex_mcp.tools.submit import DatasetKind, _build_dataset_identifier
 
 if TYPE_CHECKING:
     from servicex.models import TransformStatus
+    from servicex.servicex_adapter import ServiceXAdapter
     from servicex.servicex_client import ServiceXClient
 
 _POLL_INTERVAL_SECONDS = 5.0
@@ -76,15 +77,19 @@ def _flatten_structure(
     ]
 
 
-async def _fetch_structure_json(status: TransformStatus) -> str:
+async def _fetch_structure_json(
+    status: TransformStatus, servicex: ServiceXAdapter
+) -> str:
     """Download the transform's single output file and return run_query's JSON."""
-    minio = MinioAdapter.for_transform(status)
-    files = await minio.list_bucket()
+    # servicex picks the download path from the server's capabilities: signed
+    # HTTP URLs when it advertises generate_file_urls, direct MinIO otherwise.
+    adapter = await get_download_adapter(status, servicex)
+    files = await adapter.list_bucket()
     if not files:
         msg = f"Transform {status.request_id} completed with no output files"
         raise RuntimeError(msg)
     with tempfile.TemporaryDirectory() as local_dir:
-        path = await minio.download_file(
+        path = await adapter.download_file(
             files[0].filename, local_dir, shorten_filename=True
         )
         # uproot file reads are blocking; keep them off the event loop.
@@ -286,7 +291,7 @@ def register(mcp: MCPServer) -> None:
 
         try:
             structure: dict[str, dict[str, str]] = json.loads(
-                await _fetch_structure_json(status)
+                await _fetch_structure_json(status, client.servicex)
             )
         except Exception as exc:  # noqa: BLE001
             return classify_error(exc)
