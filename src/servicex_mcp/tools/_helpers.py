@@ -185,8 +185,10 @@ def classify_error(exc: Exception) -> CallToolResult:
     elif "not found" in msg_lower:
         guidance = (
             "The requested resource does not exist. "
-            "Use `servicex_list_transforms` or `servicex_list_datasets` "
-            "to find valid IDs."
+            "A transform's request_id is the one returned by "
+            "`servicex_submit_query` or `servicex_get_structure` (or listed by "
+            "`servicex_list_transforms`, where available); a dataset's ID is "
+            "listed by `servicex_list_datasets`."
         )
     elif "invalid transform request" in msg_lower:
         guidance = (

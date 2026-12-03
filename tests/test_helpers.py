@@ -303,8 +303,12 @@ class TestClassifyError:
             classify_error(Exception("Transform request-xyz not found"))
         )
         assert "**Recovery:**" in result
+        assert "servicex_submit_query" in result
+        assert "servicex_get_structure" in result
         assert "servicex_list_transforms" in result
+        assert "where available" in result
         assert "servicex_list_datasets" in result
+        assert "as shown by" not in result
 
     def test_invalid_transform_request_category(self) -> None:
         result = _error_text(
