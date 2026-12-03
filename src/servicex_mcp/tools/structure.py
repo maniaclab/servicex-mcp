@@ -367,7 +367,8 @@ def register(mcp: MCPServer) -> None:
             return _error(
                 f"Error: structure transform {request_id} ended with status "
                 f"{status.status.value!r}: ServiceX's dataset lookup found no "
-                "usable files.\n\n**Recovery:** Confirm the dataset name with "
+                f"usable files for {status.did}.\n\n**Recovery:** Confirm the "
+                "dataset name with "
                 "Rucio. A container that is still open, with files that have no "
                 "replica yet, is rejected as a whole even though only 1 file is "
                 "read: pass a complete dataset instead, such as one of the "
