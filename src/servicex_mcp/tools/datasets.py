@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer  # noqa: TC002
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from servicex_mcp.tools._helpers import (
     build_hints,
@@ -102,10 +102,26 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_list_datasets(
-        did_finder: str | None = None,
-        show_deleted: bool = False,
-        limit: int = 50,
-        offset: int = 0,
+        did_finder: Annotated[
+            str | None,
+            Field(
+                description="Only list datasets resolved by this DID finder "
+                "(the backend that looked up the dataset's files, e.g. 'rucio'). "
+                "Omit to list datasets from all DID finders."
+            ),
+        ] = None,
+        show_deleted: Annotated[
+            bool,
+            Field(description="Include datasets that have been deleted."),
+        ] = False,
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of datasets to return."),
+        ] = 50,
+        offset: Annotated[
+            int,
+            Field(description="Number of datasets to skip, for pagination."),
+        ] = 0,
         *,
         ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexListDatasetsResult]:
@@ -163,7 +179,14 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_get_dataset(
-        dataset_id: int, *, ctx: Context[Any, Any]
+        dataset_id: Annotated[
+            int,
+            Field(
+                description="Numeric ID of the cached dataset, as shown by `servicex_list_datasets`."
+            ),
+        ],
+        *,
+        ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, DatasetInfo]:
         """Get the full detail of one cached dataset by its dataset ID."""
         try:
@@ -191,7 +214,14 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_delete_dataset(
-        dataset_id: int, *, ctx: Context[Any, Any]
+        dataset_id: Annotated[
+            int,
+            Field(
+                description="Numeric ID of the cached dataset, as shown by `servicex_list_datasets`."
+            ),
+        ],
+        *,
+        ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexDeleteDatasetResult]:
         """Delete a cached dataset record by its dataset ID."""
         write_error = check_write_allowed(ctx.request_context.lifespan_context)

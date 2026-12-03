@@ -45,6 +45,16 @@ def registered_tools() -> dict[str, Callable[..., Awaitable[CallToolResult]]]:
     return {tool.name: tool.fn for tool in mcp._tool_manager.list_tools()}
 
 
+def test_all_tool_arguments_have_descriptions() -> None:
+    mcp = MCPServer("test")
+    register(mcp)
+    tools = mcp._tool_manager.list_tools()
+    assert tools
+    for tool in tools:
+        for name, prop in tool.parameters["properties"].items():
+            assert prop.get("description"), f"{tool.name}.{name} lacks a description"
+
+
 def _make_transform_status(**overrides: object) -> TransformStatus:
     """Build a real TransformStatus, filling in required fields with defaults.
 

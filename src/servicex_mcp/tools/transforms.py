@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer  # noqa: TC002
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from servicex_mcp.tools._helpers import (
     build_hints,
@@ -101,7 +101,18 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_list_transforms(
-        limit: int = 50, offset: int = 0, *, ctx: Context[Any, Any]
+        limit: Annotated[
+            int,
+            Field(description="Maximum number of transforms to return in this page."),
+        ] = 50,
+        offset: Annotated[
+            int,
+            Field(
+                description="Number of transforms to skip, for paging through results."
+            ),
+        ] = 0,
+        *,
+        ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexListTransformsResult]:
         """List transforms you have submitted to this ServiceX instance.
 
@@ -147,7 +158,15 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_get_transform_status(
-        transform_id: str, *, ctx: Context[Any, Any]
+        transform_id: Annotated[
+            str,
+            Field(
+                description="Request ID of the transform to look up, as shown by"
+                " `servicex_list_transforms`."
+            ),
+        ],
+        *,
+        ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, TransformInfo]:
         """Get the full status of one transform by its request ID.
 
@@ -179,7 +198,15 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_cancel_transform(
-        transform_id: str, *, ctx: Context[Any, Any]
+        transform_id: Annotated[
+            str,
+            Field(
+                description="Request ID of the running transform to cancel, as shown by"
+                " `servicex_list_transforms`."
+            ),
+        ],
+        *,
+        ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexCancelTransformResult]:
         """Cancel a running transform by its request ID."""
         write_error = check_write_allowed(ctx.request_context.lifespan_context)
@@ -209,7 +236,15 @@ def register(mcp: MCPServer) -> None:
         )
     )
     async def servicex_delete_transform(
-        transform_id: str, *, ctx: Context[Any, Any]
+        transform_id: Annotated[
+            str,
+            Field(
+                description="Request ID of the transform record to delete, as shown by"
+                " `servicex_list_transforms`."
+            ),
+        ],
+        *,
+        ctx: Context[Any, Any],
     ) -> Annotated[CallToolResult, ServicexDeleteTransformResult]:
         """Delete a transform record (and its cache entry) by request ID."""
         write_error = check_write_allowed(ctx.request_context.lifespan_context)

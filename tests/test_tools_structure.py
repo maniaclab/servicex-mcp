@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from servicex.dataset_identifier import FileListDataset, RucioDatasetIdentifier
 from servicex.models import ResultFormat, Status
@@ -14,6 +15,7 @@ from servicex.python_dataset import PythonFunction
 
 from servicex_mcp.tools import structure
 from servicex_mcp.tools.structure import _flatten_structure, register
+from servicex_mcp.tools.submit import DatasetKind
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -70,6 +72,33 @@ def submitted_query(mock_servicex_client: MagicMock) -> MagicMock:
     query.servicex.submit_transform = AsyncMock(return_value="req-123")
     mock_servicex_client.generic_query.return_value = query
     return query
+
+
+class TestServicexGetStructureSchema:
+    def _properties(self) -> dict[str, Any]:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = mcp._tool_manager.list_tools()
+        properties: dict[str, Any] = tool.parameters["properties"]
+        return properties
+
+    def test_every_argument_has_a_description(self) -> None:
+        for name, prop in self._properties().items():
+            assert prop.get("description"), name
+
+    @pytest.mark.parametrize("name", ["timeout_seconds", "limit"])
+    def test_bounded_arguments_have_min_and_max_in_the_schema(self, name: str) -> None:
+        prop = self._properties()[name]
+        assert "minimum" in prop
+        assert "maximum" in prop
+
+    def test_offset_has_a_minimum_in_the_schema(self) -> None:
+        assert self._properties()["offset"]["minimum"] == 0
+
+    def test_dataset_kind_description_names_every_kind(self) -> None:
+        prop = self._properties()["dataset_kind"]
+        for kind in get_args(DatasetKind):
+            assert kind in prop["description"], kind
 
 
 class TestFlattenStructure:
@@ -357,14 +386,29 @@ class TestServicexGetStructure:
     )
     async def test_rejects_out_of_range_bounds(
         self,
-        registered_tools: dict[str, ToolFn],
-        mock_ctx: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
         mock_servicex_client: MagicMock,
         kwargs: dict[str, int],
     ) -> None:
-        result = await registered_tools["servicex_get_structure"](
-            request_id="req-1", **kwargs, ctx=mock_ctx
+        # Go through the SDK's call path: calling `tool.fn` directly would
+        # skip the schema validation that enforces these bounds.
+        # Client(mcp) runs no lifespan, so without this patch the tool would
+        # error on the missing client_factory for any input and the test
+        # could not tell a bounds rejection from that.
+        monkeypatch.setattr(
+            structure, "get_servicex_client", lambda _ctx: mock_servicex_client
         )
+        # Fatal ends the call on its first poll if validation ever lets
+        # it through, instead of polling for up to timeout_seconds.
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.fatal)
+        )
+        mcp = MCPServer("test")
+        register(mcp)
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "servicex_get_structure", {"request_id": "req-1", **kwargs}
+            )
         assert result.is_error is True
         mock_servicex_client.get_transform_status_async.assert_not_called()
 
