@@ -23,7 +23,6 @@ from servicex_mcp.tools._helpers import (
     format_dict,
     format_list,
     get_servicex_client,
-    paginate_iter,
 )
 from servicex_mcp.tools.submit import DatasetKind, _build_dataset_identifier
 
@@ -40,6 +39,14 @@ _DONE_STATUSES = _FAILED_STATUSES | {Status.complete}
 # run_query stores the file's FileMetaData as a pseudo-tree of key -> value
 # strings alongside the real trees; it is reported separately, not as branches.
 _FILE_METADATA_KEY = "FileMetaData"
+_UNINTERPRETABLE = "uninterpretable"
+
+
+class TreeInfo(BaseModel):
+    """One tree of the file and how many branches it has."""
+
+    name: str
+    branches: int
 
 
 class BranchInfo(BaseModel):
@@ -57,21 +64,58 @@ class ServicexGetStructureResult(BaseModel):
     status: str
     complete: bool
     file_metadata: dict[str, str]
-    trees: list[str]
+    trees: list[TreeInfo]
     branches: list[BranchInfo]
+    total: int
     offset: int
     limit: int
     truncated: bool
 
 
+def _clean_type(dtype: str) -> str:
+    """Reduce run_query's ``str(branch.interpretation)`` to a usable type name."""
+    # uproot's UnknownInterpretation stringifies as a multi-line error that
+    # names the input file's storage path.
+    if "\n" in dtype:
+        return _UNINTERPRETABLE
+    # AsGroup's repr embeds the branch object (with a memory address) and every
+    # subbranch's type, though each subbranch is listed as its own row.
+    if dtype.startswith("AsGroup("):
+        return "AsGroup"
+    return dtype
+
+
+def _trees(structure: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Return run_query's trees with cycles merged and types cleaned, largest first.
+
+    run_query strips the ``;1`` cycle suffix but leaves higher ones, so a tree
+    written more than once appears once per cycle; the highest cycle is ROOT's
+    current copy. Largest first puts the event data tree (e.g. ATLAS's
+    ``CollectionTree``) ahead of metadata and I/O bookkeeping trees.
+    """
+    latest: dict[str, tuple[int, dict[str, str]]] = {}
+    for name, branches in structure.items():
+        if name == _FILE_METADATA_KEY:
+            continue
+        base, sep, cycle = name.rpartition(";")
+        tree, number = (base, int(cycle)) if sep and cycle.isdigit() else (name, 1)
+        if tree not in latest or number > latest[tree][0]:
+            latest[tree] = (number, branches)
+    ordered = sorted(latest, key=lambda tree: (-len(latest[tree][1]), tree))
+    return {
+        tree: {branch: _clean_type(dtype) for branch, dtype in latest[tree][1].items()}
+        for tree in ordered
+    }
+
+
 def _flatten_structure(
-    structure: dict[str, dict[str, str]], filter_branch: str
+    trees: dict[str, dict[str, str]], filter_branch: str, tree: str | None = None
 ) -> list[dict[str, str]]:
-    """Flatten run_query's ``{tree: {branch: type}}`` into one row per branch."""
+    """Flatten ``{tree: {branch: type}}`` into one row per matching branch."""
     return [
-        {"tree": tree, "branch": branch, "type": dtype}
-        for tree, branches in structure.items()
-        if tree != _FILE_METADATA_KEY
+        {"tree": name, "branch": branch, "type": dtype}
+        for name, branches in trees.items()
+        if tree is None or name == tree
         for branch, dtype in branches.items()
         if filter_branch in branch
     ]
@@ -222,6 +266,16 @@ def register(mcp: MCPServer) -> None:
                 le=_MAX_TIMEOUT_SECONDS,
             ),
         ] = 60,
+        tree: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Only list branches of this tree (a name from `trees` in "
+                    'an earlier result, e.g. "CollectionTree"). Omit for all '
+                    "trees, largest first."
+                )
+            ),
+        ] = None,
         filter_branch: Annotated[
             str,
             Field(
@@ -241,7 +295,7 @@ def register(mcp: MCPServer) -> None:
                 ge=1,
                 le=_MAX_LIMIT,
             ),
-        ] = 200,
+        ] = 100,
         offset: Annotated[
             int,
             Field(
@@ -264,8 +318,11 @@ def register(mcp: MCPServer) -> None:
         - `request_id` to resume an earlier call that timed out, or to page
           through its branches, without starting a new transform.
 
-        Each branch's `type` is uproot's interpretation of it, e.g.
-        "AsJagged(AsDtype('>f4'))" for a per-event list of float32.
+        `trees` lists every tree with its branch count, largest first;
+        `total` is how many branches match `tree` and `filter_branch`. Each
+        branch's `type` is uproot's interpretation of it, e.g.
+        "AsJagged(AsDtype('>f4'))" for a per-event list of float32, or
+        "uninterpretable" where uproot cannot read the branch.
         """
         if (dataset is None) == (request_id is None):
             return _error(
@@ -345,6 +402,7 @@ def register(mcp: MCPServer) -> None:
                 file_metadata={},
                 trees=[],
                 branches=[],
+                total=0,
                 offset=offset,
                 limit=limit,
                 truncated=False,
@@ -362,21 +420,41 @@ def register(mcp: MCPServer) -> None:
             return _with_resume_hint(classify_error(exc), request_id)
 
         file_metadata = structure.get(_FILE_METADATA_KEY, {})
-        trees = [t for t in structure if t != _FILE_METADATA_KEY]
-        rows, footer = paginate_iter(
-            iter(_flatten_structure(structure, filter_branch)), limit, offset
+        trees = _trees(structure)
+        if tree is not None and tree not in trees:
+            return _with_resume_hint(
+                _error(
+                    f"Error: this file has no tree named {tree!r}. Its trees: "
+                    f"{', '.join(trees) or '(none)'}."
+                ),
+                request_id,
+            )
+        matching = _flatten_structure(trees, filter_branch, tree)
+        total = len(matching)
+        rows = matching[offset : offset + limit]
+        truncated = offset + len(rows) < total
+        footer = (
+            f"\n\n---\nShowing {len(rows)} of {total} branches "
+            f"(offset={offset}). Pass `offset={offset + len(rows)}` to see more, "
+            "or narrow with `tree` / `filter_branch`."
+            if truncated
+            else ""
         )
 
+        tree_summary = ", ".join(
+            f"{name} ({len(branches)})" for name, branches in trees.items()
+        )
         sections = [f"**request_id:** {request_id}"]
         if file_metadata:
             sections.append("**File metadata:**\n" + format_dict(file_metadata))
-        sections.append(f"**Trees:** {', '.join(trees) or '(none)'}")
+        sections.append(f"**Trees (branches):** {tree_summary or '(none)'}")
         if rows:
             sections.append("**Branches:**\n" + format_list(rows))
         else:
             sections.append(
-                f"No branches match filter_branch={filter_branch!r} at "
-                f"offset={offset}. Try a shorter filter or offset=0."
+                f"No branches match tree={tree!r}, filter_branch="
+                f"{filter_branch!r} at offset={offset}. Try a shorter filter, "
+                "another tree, or offset=0."
             )
         hints = build_hints(
             [
@@ -389,11 +467,15 @@ def register(mcp: MCPServer) -> None:
             status=status.status.value,
             complete=True,
             file_metadata=file_metadata,
-            trees=trees,
+            trees=[
+                TreeInfo(name=name, branches=len(branches))
+                for name, branches in trees.items()
+            ],
             branches=[BranchInfo(**row) for row in rows],
+            total=total,
             offset=offset,
             limit=limit,
-            truncated=bool(footer),
+            truncated=truncated,
         )
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
