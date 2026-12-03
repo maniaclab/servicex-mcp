@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from servicex.models import TransformStatus
 
@@ -88,6 +89,45 @@ def _make_transform_status(**overrides: object) -> TransformStatus:
 
 
 class TestServicexListTransforms:
+    def test_schema_bounds_paging_arguments(self) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = (
+            t
+            for t in mcp._tool_manager.list_tools()
+            if t.name == "servicex_list_transforms"
+        )
+        props = tool.parameters["properties"]
+        assert props["limit"]["minimum"] == 1
+        assert props["limit"]["maximum"] == 200
+        assert props["offset"]["minimum"] == 0
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"limit": 0}, {"limit": 201}, {"offset": -1}],
+    )
+    async def test_rejects_out_of_range_bounds(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_servicex_client: MagicMock,
+        kwargs: dict[str, int],
+    ) -> None:
+        # Wire the client so an unvalidated call would reach it; otherwise the
+        # tool errors on the missing lifespan context and the test is vacuous.
+        mock_servicex_client.get_transforms_async = AsyncMock(return_value=[])
+        monkeypatch.setattr(
+            "servicex_mcp.tools.transforms.get_servicex_client",
+            lambda _ctx: mock_servicex_client,
+        )
+        # Go through the SDK's call path: calling `tool.fn` directly would
+        # skip the schema validation that enforces these bounds.
+        mcp = MCPServer("test")
+        register(mcp)
+        async with Client(mcp) as client:
+            result = await client.call_tool("servicex_list_transforms", kwargs)
+        assert result.is_error is True
+        mock_servicex_client.get_transforms_async.assert_not_called()
+
     async def test_returns_table(
         self,
         registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
