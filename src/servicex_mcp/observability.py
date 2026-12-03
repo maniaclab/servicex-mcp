@@ -29,6 +29,11 @@ MAX_REQUEST_ID_CHARS = 128
 
 log = logging.getLogger("servicex_mcp")
 
+# HTTP client loggers that write each request URL, query string included, at
+# INFO. servicex downloads results from presigned storage URLs, whose query
+# string is a bearer credential (AWSAccessKeyId, Signature, a long Expires).
+_HTTP_CLIENT_LOGGERS = ("httpx", "httpx2", "httpcore")
+
 # The broker's X-Request-ID for the request being served. A ContextVar so tool
 # code and library log calls carry it without passing it around.
 request_id_var: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -63,6 +68,13 @@ def configure_json_logging(level: str, stream: TextIO | None = None) -> None:
     handler = logging.StreamHandler(stream or sys.stdout)
     handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=level.upper(), handlers=[handler], force=True)
+    quiet_http_client_loggers()
+
+
+def quiet_http_client_loggers() -> None:
+    """Keep HTTP client request lines, and the signed URLs in them, out of logs."""
+    for name in _HTTP_CLIENT_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _request_id_from(header: str) -> str:

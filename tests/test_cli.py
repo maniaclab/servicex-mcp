@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +19,21 @@ class TestCLIServe:
         ):
             main()
         mock_mcp_cls.return_value.run.assert_called_once_with(transport="stdio")
+
+    def test_stdio_keeps_http_client_request_lines_out_of_logs(self) -> None:
+        # httpx logs each request URL at INFO, presigned-URL signatures included.
+        logger = logging.getLogger("httpx")
+        original_level = logger.level
+        logger.setLevel(logging.NOTSET)
+        try:
+            with (
+                patch("sys.argv", ["servicex-mcp", "serve"]),
+                patch("servicex_mcp.cli.serve"),
+            ):
+                main()
+            assert logger.getEffectiveLevel() == logging.WARNING
+        finally:
+            logger.setLevel(original_level)
 
     def test_default_is_not_read_only(self) -> None:
         captured: dict[str, object] = {}

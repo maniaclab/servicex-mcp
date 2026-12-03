@@ -133,6 +133,7 @@ class TestFetchStructureJson:
         adapter = MagicMock()
         result_file = MagicMock()
         result_file.filename = "out.root"
+        result_file.size = 4096
         adapter.list_bucket = AsyncMock(return_value=[result_file])
         adapter.download_file = AsyncMock(side_effect=lambda _name, d, **_: f"{d}/x")
         monkeypatch.setattr(
@@ -157,7 +158,13 @@ class TestFetchStructureJson:
         assert out == "{}"
         # servicex picks HTTP or MinIO download from the server's capabilities
         structure.get_download_adapter.assert_awaited_once_with(status, servicex)  # type: ignore[attr-defined]
-        assert adapter.download_file.await_args.args[0] == "out.root"
+        download_call = adapter.download_file.await_args
+        assert download_call is not None
+        assert download_call.args[0] == "out.root"
+        # Without expected_size, servicex sizes the file with a HEAD on the
+        # presigned URL; a GET-only signature answers 403, whose error-body
+        # Content-Length never matches the real file, so every download fails.
+        assert download_call.kwargs["expected_size"] == 4096
         assert opened[0][0] == "req-123"
 
     async def test_no_output_files_raises(self, adapter: MagicMock) -> None:
@@ -437,6 +444,67 @@ class TestServicexGetStructure:
         )
         assert result.is_error is True
         assert "Recovery" in tool_text(result)
+
+    async def test_poll_failure_after_submit_keeps_the_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,  # noqa: ARG002
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=ConnectionError("connection reset")
+        )
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        text = tool_text(result)
+        assert "connection reset" in text
+        # The transform is already running: the caller needs its id to resume.
+        assert "request_id='req-123'" in text
+
+    async def test_download_failure_keeps_the_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,  # noqa: ARG002
+        monkeypatch: pytest.MonkeyPatch,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        monkeypatch.setattr(
+            structure,
+            "_fetch_structure_json",
+            AsyncMock(side_effect=RuntimeError("Download of out.root failed")),
+        )
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        text = tool_text(result)
+        assert "Download of out.root failed" in text
+        assert "request_id='req-123'" in text
+
+    async def test_resume_failure_keeps_the_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=ConnectionError("connection reset")
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-9", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        assert "request_id='req-9'" in tool_text(result)
 
 
 class TestProgressReporting:

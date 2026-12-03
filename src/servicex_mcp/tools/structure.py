@@ -89,8 +89,14 @@ async def _fetch_structure_json(
         msg = f"Transform {status.request_id} completed with no output files"
         raise RuntimeError(msg)
     with tempfile.TemporaryDirectory() as local_dir:
+        # expected_size skips servicex's HEAD request for the file size: the
+        # presigned URL is signed for GET only, so HEAD gets a 403 whose
+        # error-body Content-Length never matches the real file.
         path = await adapter.download_file(
-            files[0].filename, local_dir, shorten_filename=True
+            files[0].filename,
+            local_dir,
+            shorten_filename=True,
+            expected_size=files[0].size,
         )
         # uproot file reads are blocking; keep them off the event loop.
         structure_json: str | None = await asyncio.to_thread(
@@ -134,6 +140,29 @@ async def _wait_for_transform(
 
 def _error(text: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
+def _with_resume_hint(result: CallToolResult, request_id: str) -> CallToolResult:
+    """Add the transform's request_id to an error raised after it was submitted.
+
+    The transform keeps running on ServiceX whatever went wrong here, and the
+    caller can only get back to it with this id.
+    """
+    hint = build_hints(
+        [
+            (
+                f"Call `servicex_get_structure` with request_id={request_id!r} "
+                "to retry without starting a new transform"
+            )
+        ]
+    )
+    content = [
+        TextContent(type="text", text=block.text + hint)
+        if isinstance(block, TextContent)
+        else block
+        for block in result.content
+    ]
+    return CallToolResult(content=content, is_error=True)
 
 
 def register(mcp: MCPServer) -> None:
@@ -260,9 +289,13 @@ def register(mcp: MCPServer) -> None:
                     result_format=ResultFormat.root_ttree,
                 )
                 request_id = await q.servicex.submit_transform(q.transform_request)
-            status = await _wait_for_transform(client, request_id, timeout_seconds, ctx)
         except Exception as exc:  # noqa: BLE001
             return classify_error(exc)
+
+        try:
+            status = await _wait_for_transform(client, request_id, timeout_seconds, ctx)
+        except Exception as exc:  # noqa: BLE001
+            return _with_resume_hint(classify_error(exc), request_id)
 
         if status.status in _FAILED_STATUSES:
             return _error(
@@ -307,7 +340,7 @@ def register(mcp: MCPServer) -> None:
                 await _fetch_structure_json(status, client.servicex)
             )
         except Exception as exc:  # noqa: BLE001
-            return classify_error(exc)
+            return _with_resume_hint(classify_error(exc), request_id)
 
         file_metadata = structure.get(_FILE_METADATA_KEY, {})
         trees = [t for t in structure if t != _FILE_METADATA_KEY]
