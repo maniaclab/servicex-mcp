@@ -386,11 +386,23 @@ class TestServicexGetStructure:
     )
     async def test_rejects_out_of_range_bounds(
         self,
+        monkeypatch: pytest.MonkeyPatch,
         mock_servicex_client: MagicMock,
         kwargs: dict[str, int],
     ) -> None:
         # Go through the SDK's call path: calling `tool.fn` directly would
         # skip the schema validation that enforces these bounds.
+        # Client(mcp) runs no lifespan, so without this patch the tool would
+        # error on the missing client_factory for any input and the test
+        # could not tell a bounds rejection from that.
+        monkeypatch.setattr(
+            structure, "get_servicex_client", lambda _ctx: mock_servicex_client
+        )
+        # Fatal ends the call on its first poll if validation ever lets
+        # it through, instead of polling for up to timeout_seconds.
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.fatal)
+        )
         mcp = MCPServer("test")
         register(mcp)
         async with Client(mcp) as client:
