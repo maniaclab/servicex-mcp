@@ -15,7 +15,12 @@ from servicex.models import ResultFormat, Status
 from servicex.python_dataset import PythonFunction
 
 from servicex_mcp.tools import structure
-from servicex_mcp.tools.structure import _flatten_structure, register
+from servicex_mcp.tools.structure import (
+    _clean_type,
+    _flatten_structure,
+    _trees,
+    register,
+)
 from servicex_mcp.tools.submit import DatasetKind
 
 if TYPE_CHECKING:
@@ -103,6 +108,11 @@ class TestServicexGetStructureSchema:
     def test_offset_has_a_minimum_in_the_schema(self) -> None:
         assert self._properties()["offset"]["minimum"] == 0
 
+    def test_default_limit_keeps_a_page_small(self) -> None:
+        # Each row appears twice in a response (structured content and the
+        # text table); 200 rows of a real DAOD_PHYSLITE file came to ~55 KB.
+        assert self._properties()["limit"]["default"] == 100
+
     @pytest.mark.parametrize("name", ["timeout_seconds", "limit"])
     def test_bounded_arguments_state_their_range_in_the_description(
         self, name: str
@@ -118,21 +128,87 @@ class TestServicexGetStructureSchema:
             assert kind in prop["description"], kind
 
 
+# What run_query produced for real on an ATLAS DAOD_PHYSLITE file (uproot
+# 5.7.8), with the storage path shortened.
+_UNKNOWN_INTERPRETATION = (
+    "none of the rules matched\n"
+    "in file root://cache:1094//root://site:1094//rucio/DAOD_PHYSLITE.pool.root.1\n"
+    "in object /MetaData;1:FileMetaDataAux./FileMetaDataAux.xAOD::AuxInfoBase"
+)
+_AS_GROUP = (
+    "AsGroup(<TBranchElement 'FileMetaDataAux.' (5 subbranches) at "
+    "0x7f1b6da7b770>, {'FileMetaDataAux.productionRelease': "
+    "AsStrings(header_bytes=6)})"
+)
+
+
+class TestCleanType:
+    def test_uninterpretable_branch_hides_the_error_and_file_path(self) -> None:
+        assert _clean_type(_UNKNOWN_INTERPRETATION) == "uninterpretable"
+
+    def test_as_group_drops_the_object_repr_and_subbranch_types(self) -> None:
+        # The subbranches are listed as their own rows already.
+        assert _clean_type(_AS_GROUP) == "AsGroup"
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            "AsDtype('>u4')",
+            "AsJagged(AsDtype('>f4'), header_bytes=10)",
+            "AsStrings()",
+        ],
+    )
+    def test_ordinary_types_are_unchanged(self, dtype: str) -> None:
+        assert _clean_type(dtype) == dtype
+
+
+class TestTrees:
+    def test_file_metadata_is_not_a_tree(self) -> None:
+        assert "FileMetaData" not in _trees(_STRUCTURE)
+
+    def test_largest_tree_first_then_by_name(self) -> None:
+        trees = _trees(
+            {
+                "MetaData": {"a": "AsStrings()"},
+                "POOLContainer": {"b": "AsStrings()"},
+                "CollectionTree": {"c": "AsStrings()", "d": "AsStrings()"},
+            }
+        )
+        assert list(trees) == ["CollectionTree", "MetaData", "POOLContainer"]
+
+    def test_cycles_merge_into_one_tree_keeping_the_highest(self) -> None:
+        # run_query strips ";1" but leaves higher cycles; the highest cycle is
+        # ROOT's current copy of the tree, the lower ones stale backups.
+        trees = _trees(
+            {
+                "##Params;2": {"old": "AsStrings()"},
+                "##Params;3": {"new": "AsStrings()"},
+                "CollectionTree": {"c": "AsStrings()"},
+            }
+        )
+        assert trees["##Params"] == {"new": "AsStrings()"}
+        assert set(trees) == {"##Params", "CollectionTree"}
+
+    def test_types_are_cleaned(self) -> None:
+        trees = _trees({"MetaData": {"x": _UNKNOWN_INTERPRETATION, "y": _AS_GROUP}})
+        assert trees["MetaData"] == {"x": "uninterpretable", "y": "AsGroup"}
+
+
 class TestFlattenStructure:
-    def test_rows_skip_file_metadata(self) -> None:
-        rows = _flatten_structure(_STRUCTURE, filter_branch="")
-        assert {"tree": "MetaData", "branch": "FileMetaDataAuxDyn.dataType"} in [
-            {"tree": r["tree"], "branch": r["branch"]} for r in rows
-        ]
-        assert all(r["tree"] != "FileMetaData" for r in rows)
-        assert len(rows) == 4
+    def test_one_row_per_branch_in_tree_order(self) -> None:
+        rows = _flatten_structure(_trees(_STRUCTURE), filter_branch="")
+        assert [r["tree"] for r in rows] == ["CollectionTree"] * 3 + ["MetaData"]
 
     def test_filter_branch_is_a_substring_match(self) -> None:
-        rows = _flatten_structure(_STRUCTURE, filter_branch="pt")
+        rows = _flatten_structure(_trees(_STRUCTURE), filter_branch="pt")
         assert [r["branch"] for r in rows] == [
             "AnalysisElectronsAuxDyn.pt",
             "AnalysisMuonsAuxDyn.pt",
         ]
+
+    def test_tree_restricts_rows_to_that_tree(self) -> None:
+        rows = _flatten_structure(_trees(_STRUCTURE), filter_branch="", tree="MetaData")
+        assert [r["branch"] for r in rows] == ["FileMetaDataAuxDyn.dataType"]
 
 
 class TestFetchStructureJson:
@@ -232,7 +308,11 @@ class TestServicexGetStructure:
         assert payload["status"] == "Complete"
         assert payload["complete"] is True
         assert payload["file_metadata"] == {"dataType": "StreamDAOD_PHYS"}
-        assert payload["trees"] == ["CollectionTree", "MetaData"]
+        assert payload["trees"] == [
+            {"name": "CollectionTree", "branches": 3},
+            {"name": "MetaData", "branches": 1},
+        ]
+        assert payload["total"] == 4
         assert len(payload["branches"]) == 4
         assert payload["truncated"] is False
 
@@ -317,12 +397,54 @@ class TestServicexGetStructure:
         assert first.structured_content is not None
         assert first.structured_content["truncated"] is True
         assert len(first.structured_content["branches"]) == 2
+        assert first.structured_content["total"] == 4
         assert "offset=2" in tool_text(first)
+        assert "2 of 4" in tool_text(first)
 
         second = await fn(request_id="req-123", limit=2, offset=2, ctx=mock_ctx)
         assert second.structured_content is not None
         assert second.structured_content["truncated"] is False
         assert len(second.structured_content["branches"]) == 2
+
+    async def test_tree_restricts_branches_and_total(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", tree="MetaData", ctx=mock_ctx
+        )
+        payload = result.structured_content
+        assert payload is not None
+        assert [b["tree"] for b in payload["branches"]] == ["MetaData"]
+        assert payload["total"] == 1
+        # The tree list still shows every tree, so the caller can switch.
+        assert [t["name"] for t in payload["trees"]] == ["CollectionTree", "MetaData"]
+
+    async def test_unknown_tree_is_an_error_naming_the_trees(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,  # noqa: ARG002
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", tree="Nope", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        text = tool_text(result)
+        assert "CollectionTree" in text
+        assert "MetaData" in text
+        assert "request_id='req-123'" in text
 
     async def test_filter_branch_applies(
         self,
