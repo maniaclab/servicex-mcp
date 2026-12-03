@@ -9,9 +9,12 @@ from typing import TYPE_CHECKING, TypeVar
 from unittest.mock import MagicMock
 
 import pytest
+from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
+from mcp.types import TextContent
 from servicex.models import CachedDataset
 
+from servicex_mcp.tools import datasets
 from servicex_mcp.tools.datasets import register
 
 if TYPE_CHECKING:
@@ -65,6 +68,49 @@ def _make_cached_dataset(**overrides: object) -> CachedDataset:
 
 
 class TestServicexListDatasets:
+    def test_limit_and_offset_bounds_in_schema(self) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        tool = next(
+            t
+            for t in mcp._tool_manager.list_tools()
+            if t.name == "servicex_list_datasets"
+        )
+        properties = tool.parameters["properties"]
+        assert properties["limit"]["minimum"] == 1
+        assert properties["limit"]["maximum"] == 200
+        assert properties["offset"]["minimum"] == 0
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"limit": 0}, {"limit": 201}, {"offset": -1}],
+    )
+    async def test_rejects_out_of_range_bounds(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_servicex_client: MagicMock,
+        kwargs: dict[str, int],
+    ) -> None:
+        # Go through the SDK's call path: calling `tool.fn` directly would
+        # skip the schema validation that enforces these bounds. The client
+        # is patched in so that, without validation, the call would reach it.
+        monkeypatch.setattr(
+            datasets, "get_servicex_client", lambda _ctx: mock_servicex_client
+        )
+        mcp = MCPServer("test")
+        register(mcp)
+        async with Client(mcp) as client:
+            result = await client.call_tool("servicex_list_datasets", kwargs)
+        assert result.is_error is True
+        # Any other failure would also set is_error, so check the message
+        # comes from schema validation of the offending argument.
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        text = content.text
+        assert "validation error" in text
+        assert next(iter(kwargs)) in text
+        mock_servicex_client.get_datasets.assert_not_called()
+
     async def test_returns_table(
         self,
         registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],

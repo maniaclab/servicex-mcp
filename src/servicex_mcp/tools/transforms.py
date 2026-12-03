@@ -86,6 +86,10 @@ class ServicexDeleteTransformResult(BaseModel):
     transform_id: str
 
 
+# Upper bound on `limit` so a single call cannot request an unbounded page.
+_MAX_LIMIT = 200
+
+
 def register(mcp: MCPServer) -> None:
     """Register the transform-related MCP tools.
 
@@ -103,12 +107,20 @@ def register(mcp: MCPServer) -> None:
     async def servicex_list_transforms(
         limit: Annotated[
             int,
-            Field(description="Maximum number of transforms to return in this page."),
+            Field(
+                ge=1,
+                le=_MAX_LIMIT,
+                description=(
+                    "Maximum number of transforms to return in this page "
+                    f"(1-{_MAX_LIMIT})."
+                ),
+            ),
         ] = 50,
         offset: Annotated[
             int,
             Field(
-                description="Number of transforms to skip, for paging through results."
+                ge=0,
+                description="Number of transforms to skip, for paging through results.",
             ),
         ] = 0,
         *,

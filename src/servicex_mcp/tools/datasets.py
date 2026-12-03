@@ -37,6 +37,10 @@ _DATASET_KEYS = [
 
 _BYTE_KEYS = frozenset({"size"})
 
+# Upper bound on one page of datasets, so a single call cannot request an
+# unbounded response.
+_MAX_LIMIT = 200
+
 
 def _dataset_to_dict(d: CachedDataset) -> dict[str, Any]:
     # CachedDataset.files (the per-file record list) is deliberately omitted:
@@ -116,11 +120,19 @@ def register(mcp: MCPServer) -> None:
         ] = False,
         limit: Annotated[
             int,
-            Field(description="Maximum number of datasets to return."),
+            Field(
+                ge=1,
+                le=_MAX_LIMIT,
+                description="Maximum number of datasets to return "
+                f"(1 to {_MAX_LIMIT}).",
+            ),
         ] = 50,
         offset: Annotated[
             int,
-            Field(description="Number of datasets to skip, for pagination."),
+            Field(
+                ge=0,
+                description="Number of datasets to skip, for pagination.",
+            ),
         ] = 0,
         *,
         ctx: Context[Any, Any],
