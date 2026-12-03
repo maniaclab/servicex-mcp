@@ -297,6 +297,21 @@ def register(mcp: MCPServer) -> None:
         except Exception as exc:  # noqa: BLE001
             return _with_resume_hint(classify_error(exc), request_id)
 
+        if status.status == Status.bad_dataset:
+            # ServiceX's Rucio DID finder rejects a whole container when any
+            # of its files lacks a replica (e.g. a container still open in
+            # production), even though this transform reads only 1 file. The
+            # finder's message does not reach TransformStatus, so name the
+            # common cause rather than guess at the codegen.
+            return _error(
+                f"Error: structure transform {request_id} ended with status "
+                f"{status.status.value!r}: ServiceX's dataset lookup found no "
+                "usable files.\n\n**Recovery:** Confirm the dataset name with "
+                "Rucio. A container that is still open, with files that have no "
+                "replica yet, is rejected as a whole even though only 1 file is "
+                "read: pass a complete dataset instead, such as one of the "
+                f"container's child datasets. Transform log: {status.log_url}"
+            )
         if status.status in _FAILED_STATUSES:
             return _error(
                 f"Error: structure transform {request_id} ended with status "
