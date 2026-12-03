@@ -119,17 +119,22 @@ class TestFlattenStructure:
 
 
 class TestFetchStructureJson:
-    async def test_downloads_first_result_file_and_reads_it(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        minio = MagicMock()
+    @pytest.fixture
+    def adapter(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+        """Stand in for whichever download adapter servicex picks."""
+        adapter = MagicMock()
         result_file = MagicMock()
         result_file.filename = "out.root"
-        minio.list_bucket = AsyncMock(return_value=[result_file])
-        minio.download_file = AsyncMock(side_effect=lambda _name, d, **_: f"{d}/x")
-        adapter_cls = MagicMock()
-        adapter_cls.for_transform.return_value = minio
-        monkeypatch.setattr(structure, "MinioAdapter", adapter_cls)
+        adapter.list_bucket = AsyncMock(return_value=[result_file])
+        adapter.download_file = AsyncMock(side_effect=lambda _name, d, **_: f"{d}/x")
+        monkeypatch.setattr(
+            structure, "get_download_adapter", AsyncMock(return_value=adapter)
+        )
+        return adapter
+
+    async def test_downloads_first_result_file_and_reads_it(
+        self, monkeypatch: pytest.MonkeyPatch, adapter: MagicMock
+    ) -> None:
         opened: list[Any] = []
 
         def _open(sample: str, paths: list[str]) -> str:
@@ -137,38 +142,30 @@ class TestFetchStructureJson:
             return "{}"
 
         monkeypatch.setattr(structure, "open_delivered_file", _open)
+        status = _status(Status.complete)
+        servicex = MagicMock()
 
-        out = await structure._fetch_structure_json(_status(Status.complete))
+        out = await structure._fetch_structure_json(status, servicex)
         assert out == "{}"
-        assert minio.download_file.await_args.args[0] == "out.root"
+        # servicex picks HTTP or MinIO download from the server's capabilities
+        structure.get_download_adapter.assert_awaited_once_with(status, servicex)  # type: ignore[attr-defined]
+        assert adapter.download_file.await_args.args[0] == "out.root"
         assert opened[0][0] == "req-123"
 
-    async def test_no_output_files_raises(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        minio = MagicMock()
-        minio.list_bucket = AsyncMock(return_value=[])
-        adapter_cls = MagicMock()
-        adapter_cls.for_transform.return_value = minio
-        monkeypatch.setattr(structure, "MinioAdapter", adapter_cls)
+    async def test_no_output_files_raises(self, adapter: MagicMock) -> None:
+        adapter.list_bucket = AsyncMock(return_value=[])
         with pytest.raises(RuntimeError, match="no output files"):
-            await structure._fetch_structure_json(_status(Status.complete))
+            await structure._fetch_structure_json(_status(Status.complete), MagicMock())
 
     async def test_unreadable_output_raises(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        adapter: MagicMock,  # noqa: ARG002
     ) -> None:
-        minio = MagicMock()
-        result_file = MagicMock()
-        result_file.filename = "out.root"
-        minio.list_bucket = AsyncMock(return_value=[result_file])
-        minio.download_file = AsyncMock(return_value="/nowhere/x")
-        adapter_cls = MagicMock()
-        adapter_cls.for_transform.return_value = minio
-        monkeypatch.setattr(structure, "MinioAdapter", adapter_cls)
         # open_delivered_file logs and returns None rather than raising
         monkeypatch.setattr(structure, "open_delivered_file", lambda *_: None)
         with pytest.raises(RuntimeError, match="could not read"):
-            await structure._fetch_structure_json(_status(Status.complete))
+            await structure._fetch_structure_json(_status(Status.complete), MagicMock())
 
 
 class TestServicexGetStructure:
@@ -197,6 +194,9 @@ class TestServicexGetStructure:
         assert kwargs["result_format"] == ResultFormat.root_ttree
         submitted_query.servicex.submit_transform.assert_awaited_once()
         fetch_structure.assert_awaited_once()
+        fetch_call = fetch_structure.await_args
+        assert fetch_call is not None
+        assert fetch_call.args[1] is mock_servicex_client.servicex
 
         text = tool_text(result)
         assert "CollectionTree" in text

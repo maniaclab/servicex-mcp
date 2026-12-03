@@ -28,7 +28,7 @@ classifiers = [
 ]
 dynamic = ["version"]
 dependencies = [
-  "servicex>=3.3.0",
+  "servicex>=3.4.0",
   "mcp>=2.0.0,<3",
   "httpx2>=2.0.0",
   "pydantic>=2.11",
