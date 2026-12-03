@@ -283,6 +283,208 @@ class TestServicexListTransforms:
         assert result.is_error is True
 
 
+class TestTransformOutcomeInList:
+    async def test_every_row_and_the_table_carry_the_outcome(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transforms_async = AsyncMock(
+            return_value=[
+                _make_transform_status(request_id="req-ok"),
+                _make_transform_status(
+                    request_id="req-bad", **{"files-completed": 0, "files-failed": 1}
+                ),
+            ]
+        )
+        result = await registered_tools["servicex_list_transforms"](ctx=mock_ctx)
+        assert result.structured_content is not None
+        outcomes = {
+            row["request_id"]: row["outcome"]
+            for row in result.structured_content["transforms"]
+        }
+        assert outcomes == {"req-ok": "succeeded", "req-bad": "failed"}
+        header = tool_text(result).splitlines()[0]
+        assert "| outcome |" in header
+        assert header.index("status") < header.index("outcome")
+
+    def test_docstring_says_to_read_outcome_not_status(self) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = (
+            t
+            for t in mcp._tool_manager.list_tools()
+            if t.name == "servicex_list_transforms"
+        )
+        assert "outcome" in tool.description
+
+
+_FAILED = {"files": 1, "files-completed": 0, "files-failed": 1}
+
+
+class TestServicexGetTransformStatusOutcome:
+    @pytest.mark.parametrize(
+        ("overrides", "outcome"),
+        [
+            ({}, "succeeded"),
+            (_FAILED, "failed"),
+            (
+                {"files": 4, "files-completed": 3, "files-failed": 1},
+                "partially_failed",
+            ),
+            ({"status": "Running"}, "in_progress"),
+            ({"status": "Canceled"}, "canceled"),
+            ({"status": "Fatal"}, "failed"),
+        ],
+    )
+    async def test_outcome_is_in_the_payload_and_the_first_line(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+        overrides: dict[str, object],
+        outcome: str,
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(**overrides)
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        result = await fn(transform_id="req-1", ctx=mock_ctx)
+        assert result.structured_content is not None
+        assert result.structured_content["outcome"] == outcome
+        assert tool_text(result).startswith(f"**Outcome: {outcome}**")
+
+    async def test_all_files_failed_complete_transform_reads_as_failed(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(**_FAILED)
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        result = await fn(transform_id="req-1", ctx=mock_ctx)
+        text = tool_text(result)
+        assert text.splitlines()[0] == (
+            "**Outcome: failed**: 0 of 1 files completed, 1 failed "
+            '(ServiceX status "Complete" means the transform finished, '
+            "not that it succeeded)."
+        )
+        assert "servicex_get_dataset" in text
+        assert "did_id=1" in text
+        assert "servicex_get_structure" in text
+        assert "num_files=1" in text
+        assert "needs a human with a browser login" in text
+        assert "rather than trying to open it" in text
+        assert "servicex_cancel_transform" not in text
+
+    async def test_partial_failure_gets_the_failure_steps(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(
+                **{"files": 4, "files-completed": 3, "files-failed": 1}
+            )
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        text = tool_text(await fn(transform_id="req-1", ctx=mock_ctx))
+        assert text.startswith("**Outcome: partially_failed**: 3 of 4 files")
+        assert "1 failed" in text
+        assert "servicex_get_dataset" in text
+        assert "needs a human with a browser login" in text
+
+    async def test_in_progress_hints_poll_and_cancel(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(
+                status="Running", **{"files-completed": 2}
+            )
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        text = tool_text(await fn(transform_id="req-1", ctx=mock_ctx))
+        assert text.startswith("**Outcome: in_progress**: 2 of 10 files completed")
+        assert "servicex_get_transform_status" in text.split("**Next steps:**")[1]
+        assert "servicex_cancel_transform" in text
+        assert "browser login" not in text
+
+    async def test_succeeded_has_no_failure_steps(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status()
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        text = tool_text(await fn(transform_id="req-1", ctx=mock_ctx))
+        assert text.startswith("**Outcome: succeeded**: all 10 files completed")
+        assert "browser login" not in text
+        assert "servicex_cancel_transform" not in text
+        assert "servicex_delete_transform" in text
+
+    async def test_canceled_says_so(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(status="Canceled")
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        text = tool_text(await fn(transform_id="req-1", ctx=mock_ctx))
+        assert text.startswith("**Outcome: canceled**")
+        assert "servicex_submit_query" in text
+
+    async def test_unknown_status_is_reported_raw(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        # A status the installed servicex does not define cannot be built as a
+        # real TransformStatus, so patch one onto a real instance.
+        transform = _make_transform_status()
+        object.__setattr__(transform, "status", MagicMock(value="Quarantined"))
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=transform
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        result = await fn(transform_id="req-1", ctx=mock_ctx)
+        text = tool_text(result)
+        assert text.startswith("**Outcome: unknown**")
+        assert "Quarantined" in text.splitlines()[0]
+        assert "Report" in text
+        assert result.structured_content is not None
+        assert result.structured_content["outcome"] == "unknown"
+
+    @pytest.mark.parametrize("tool_name", ["servicex_get_transform_status"])
+    def test_docstring_says_to_read_outcome_not_status(self, tool_name: str) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = (t for t in mcp._tool_manager.list_tools() if t.name == tool_name)
+        assert "outcome" in tool.description
+        assert "not `status`" in tool.description
+
+
 class TestServicexGetTransformStatus:
     async def test_returns_detail(
         self,
@@ -301,7 +503,6 @@ class TestServicexGetTransformStatus:
         text = tool_text(result)
         assert "req-42" in text
         assert "Complete" in text
-        assert "servicex_cancel_transform" in text
         assert "servicex_delete_transform" in text
         assert result.structured_content is not None
         assert result.structured_content["request_id"] == "req-42"

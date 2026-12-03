@@ -10,6 +10,8 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
 from servicex_mcp.tools._helpers import (
+    LOG_URL_HUMAN_ONLY,
+    TransformOutcome,
     build_hints,
     check_write_allowed,
     classify_error,
@@ -17,6 +19,7 @@ from servicex_mcp.tools._helpers import (
     format_list,
     get_servicex_client,
     paginate_iter,
+    transform_outcome,
 )
 
 if TYPE_CHECKING:
@@ -26,6 +29,7 @@ _TRANSFORM_KEYS = [
     "request_id",
     "title",
     "status",
+    "outcome",
     "did",
     "did_id",
     "files",
@@ -43,6 +47,70 @@ _TRANSFORM_KEYS = [
 _SELECTION_LIST_MAX_CHARS = 200
 
 
+def _outcome_summary(t: TransformStatus, outcome: TransformOutcome) -> str:
+    """One line saying what happened to the transform, for the top of the text."""
+    status = t.status.value
+    counts = f"{t.files_completed} of {t.files} files completed"
+    if outcome == "in_progress":
+        return f'**Outcome: {outcome}**: {counts} so far (ServiceX status "{status}").'
+    if outcome == "succeeded":
+        return f"**Outcome: {outcome}**: all {t.files} files completed."
+    if outcome in ("failed", "partially_failed") and status == "Complete":
+        return (
+            f"**Outcome: {outcome}**: {counts}, {t.files_failed} failed "
+            f'(ServiceX status "{status}" means the transform finished, not '
+            "that it succeeded)."
+        )
+    if outcome in ("failed", "partially_failed"):
+        return (
+            f'**Outcome: {outcome}**: ServiceX status "{status}"; {counts}, '
+            f"{t.files_failed} failed."
+        )
+    if outcome == "canceled":
+        return f"**Outcome: {outcome}**: the transform was canceled; {counts}."
+    return (
+        f'**Outcome: {outcome}**: ServiceX reported status "{status}", which '
+        "this server does not recognise."
+    )
+
+
+def _outcome_hints(t: TransformStatus, outcome: TransformOutcome) -> list[str]:
+    """Next steps an agent can take for a transform with this outcome."""
+    if outcome == "in_progress":
+        return [
+            (
+                "Poll again with `servicex_get_transform_status` until the "
+                "outcome is no longer in_progress"
+            ),
+            "Use `servicex_cancel_transform` to stop it",
+        ]
+    if outcome in ("failed", "partially_failed"):
+        return [
+            f"Re-check the dataset with `servicex_get_dataset` (did_id={t.did_id})",
+            "Check the branch names with `servicex_get_structure` before resubmitting",
+            (
+                "Retry with `num_files=1` in `servicex_submit_query` to get a "
+                "faster, smaller failure"
+            ),
+            LOG_URL_HUMAN_ONLY,
+            "Use `servicex_delete_transform` to remove the failed record",
+        ]
+    if outcome == "canceled":
+        return [
+            "Use `servicex_submit_query` to submit it again",
+            "Use `servicex_delete_transform` to remove the record",
+        ]
+    if outcome == "succeeded":
+        return ["Use `servicex_delete_transform` to remove a finished one"]
+    return [
+        (
+            f'Report the raw ServiceX status "{t.status.value}" to the user; '
+            "this server does not recognise it, so do not assume the "
+            "transform worked"
+        )
+    ]
+
+
 def _transform_to_dict(
     t: TransformStatus, max_selection_chars: int | None = None
 ) -> dict[str, Any]:
@@ -55,6 +123,7 @@ def _transform_to_dict(
         "request_id": t.request_id,
         "title": t.title,
         "status": t.status.value,
+        "outcome": transform_outcome(t),
         "did": t.did,
         "did_id": t.did_id,
         "result_format": t.result_format.value,
@@ -76,6 +145,7 @@ class TransformInfo(BaseModel):
     request_id: str
     title: str | None
     status: str
+    outcome: TransformOutcome
     did: str
     did_id: int
     result_format: str
@@ -153,8 +223,11 @@ def register(mcp: MCPServer) -> None:
     ) -> Annotated[CallToolResult, ServicexListTransformsResult]:
         """List transforms you have submitted to this ServiceX instance.
 
-        Shows status, dataset (`did`), file completion counts, and timing for
-        each transform. The submitted query (`selection`) is truncated; use
+        Shows status, outcome, dataset (`did`), file completion counts, and
+        timing for each transform. Read `outcome`, not `status`: ServiceX's
+        "Complete" status only means the transform finished, and `outcome`
+        says whether it succeeded, partially failed or failed. The submitted
+        query (`selection`) is truncated; use
         `servicex_get_transform_status` for full detail on one transform. A
         transform's `did_id` can be passed to `servicex_get_dataset` for the
         dataset's file counts and lookup status.
@@ -212,8 +285,12 @@ def register(mcp: MCPServer) -> None:
     ) -> Annotated[CallToolResult, TransformInfo]:
         """Get the full status of one transform by its request ID.
 
-        Includes the dataset (`did`), the full submitted query (`selection`),
-        and a log_url for debugging once the transform completes. The `did_id`
+        Read `outcome`, not `status`: ServiceX's "Complete" status only means
+        the transform finished, not that it succeeded. `outcome` is one of
+        in_progress, succeeded, partially_failed, failed, canceled or unknown,
+        and the text starts with it. Includes the dataset (`did`), the full
+        submitted query (`selection`), and a `log_url` that only a human with
+        a browser login can open. The `did_id`
         can be passed to `servicex_get_dataset` for the dataset's file counts
         and lookup status.
         """
@@ -222,14 +299,15 @@ def register(mcp: MCPServer) -> None:
             t = await client.get_transform_status_async(transform_id)
         except Exception as exc:  # noqa: BLE001
             return classify_error(exc)
-        hints = build_hints(
-            [
-                "Use `servicex_cancel_transform` to stop a running transform",
-                "Use `servicex_delete_transform` to remove a finished one",
-            ]
+        info = _transform_to_dict(t)
+        outcome = info["outcome"]
+        text = (
+            _outcome_summary(t, outcome)
+            + "\n\n"
+            + format_dict(info)
+            + build_hints(_outcome_hints(t, outcome))
         )
-        text = format_dict(_transform_to_dict(t)) + hints
-        payload = TransformInfo(**_transform_to_dict(t))
+        payload = TransformInfo(**info)
         return CallToolResult(
             content=[TextContent(type="text", text=text)],
             structured_content=payload.model_dump(mode="json"),
