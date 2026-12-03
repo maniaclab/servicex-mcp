@@ -56,6 +56,27 @@ def test_all_tool_arguments_have_descriptions() -> None:
             assert prop.get("description"), f"{tool.name}.{name} lacks a description"
 
 
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "servicex_get_transform_status",
+        "servicex_cancel_transform",
+        "servicex_delete_transform",
+    ],
+)
+def test_transform_id_comes_from_submit_query_not_only_the_list_tool(
+    tool_name: str,
+) -> None:
+    mcp = MCPServer("test")
+    register(mcp)
+    (tool,) = (t for t in mcp._tool_manager.list_tools() if t.name == tool_name)
+    description = tool.parameters["properties"]["transform_id"]["description"]
+    assert "servicex_submit_query" in description
+    assert "servicex_get_structure" in description
+    assert "where available" in description
+    assert "as shown by" not in description
+
+
 def _make_transform_status(**overrides: object) -> TransformStatus:
     """Build a real TransformStatus, filling in required fields with defaults.
 

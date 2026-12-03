@@ -276,8 +276,10 @@ def register(mcp: MCPServer) -> None:
         transform_id: Annotated[
             str,
             Field(
-                description="Request ID of the transform to look up, as shown by"
-                " `servicex_list_transforms`."
+                description="Request ID of the transform to look up: the"
+                " `request_id` returned by `servicex_submit_query` or"
+                " `servicex_get_structure` (or listed by"
+                " `servicex_list_transforms`, where available)."
             ),
         ],
         *,
@@ -324,8 +326,10 @@ def register(mcp: MCPServer) -> None:
         transform_id: Annotated[
             str,
             Field(
-                description="Request ID of the running transform to cancel, as shown by"
-                " `servicex_list_transforms`."
+                description="Request ID of the running transform to cancel: the"
+                " `request_id` returned by `servicex_submit_query` or"
+                " `servicex_get_structure` (or listed by"
+                " `servicex_list_transforms`, where available)."
             ),
         ],
         *,
@@ -362,8 +366,10 @@ def register(mcp: MCPServer) -> None:
         transform_id: Annotated[
             str,
             Field(
-                description="Request ID of the transform record to delete, as shown by"
-                " `servicex_list_transforms`."
+                description="Request ID of the transform record to delete: the"
+                " `request_id` returned by `servicex_submit_query` or"
+                " `servicex_get_structure` (or listed by"
+                " `servicex_list_transforms`, where available)."
             ),
         ],
         *,
