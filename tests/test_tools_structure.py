@@ -488,6 +488,60 @@ class TestServicexGetStructure:
         text = tool_text(result)
         assert value.value in text
         assert "https://logs/req-123" in text
+        assert "req-123" in text
+        assert "needs a human with a browser login" in text
+        assert "check the transform log" not in text.lower()
+
+    @pytest.mark.parametrize(
+        ("files_completed", "files_failed"), [(0, 1), (1, 1), (None, 1)]
+    )
+    async def test_complete_with_failed_files_is_an_error_not_read_as_output(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,
+        tool_text: Callable[[CallToolResult], str],
+        files_completed: int | None,
+        files_failed: int,
+    ) -> None:
+        # ServiceX reports "Complete" for a transform whose every file failed.
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(
+                Status.complete,
+                files_completed=files_completed,
+                files_failed=files_failed,
+                log_url="https://logs/req-123",
+            )
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        fetch_structure.assert_not_awaited()
+        text = tool_text(result)
+        assert "req-123" in text
+        assert "https://logs/req-123" in text
+        assert "needs a human with a browser login" in text
+        assert "check the transform log" not in text.lower()
+
+    async def test_unrecognised_status_reports_still_waiting_not_a_read(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(MagicMock(value="Quarantined"))
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-123", timeout_seconds=0, ctx=mock_ctx
+        )
+        fetch_structure.assert_not_awaited()
+        assert result.structured_content is not None
+        assert result.structured_content["complete"] is False
+        assert result.structured_content["status"] == "Quarantined"
 
     async def test_bad_dataset_names_the_dataset_lookup_not_the_codegen(
         self,
@@ -511,6 +565,8 @@ class TestServicexGetStructure:
         assert "codegen" not in text
         assert "complete dataset" in text
         assert "child dataset" in text
+        assert "needs a human with a browser login" in text
+        assert "check the transform log" not in text.lower()
 
     async def test_read_only_mode_blocks_new_submission(
         self,
