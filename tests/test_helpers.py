@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
 from af_credentials.proxy import ProxyNotAvailableError, ProxyRedeemError
 from mcp.types import CallToolResult, TextContent
+from servicex.models import Status
 
 from servicex_mcp.auth.factory import EnvBasedClientFactory
 from servicex_mcp.tools._helpers import (
@@ -18,7 +21,18 @@ from servicex_mcp.tools._helpers import (
     get_servicex_client,
     human_bytes,
     paginate_iter,
+    transform_outcome,
 )
+
+
+def _transform(
+    status: Any, files_completed: int | None, files_failed: int | None
+) -> MagicMock:
+    transform = MagicMock()
+    transform.status = status
+    transform.files_completed = files_completed
+    transform.files_failed = files_failed
+    return transform
 
 
 def _error_text(result: CallToolResult) -> str:
@@ -289,8 +303,12 @@ class TestClassifyError:
             classify_error(Exception("Transform request-xyz not found"))
         )
         assert "**Recovery:**" in result
+        assert "servicex_submit_query" in result
+        assert "servicex_get_structure" in result
         assert "servicex_list_transforms" in result
+        assert "where available" in result
         assert "servicex_list_datasets" in result
+        assert "as shown by" not in result
 
     def test_invalid_transform_request_category(self) -> None:
         result = _error_text(
@@ -365,3 +383,56 @@ class TestCheckWriteAllowed:
 
     def test_missing_key_defaults_to_writable(self) -> None:
         assert check_write_allowed({}) is None
+
+
+class TestTransformOutcome:
+    @pytest.mark.parametrize(
+        "status",
+        [Status.submitted, Status.looking, Status.pending, Status.running],
+    )
+    @pytest.mark.parametrize(("completed", "failed"), [(0, 0), (None, None), (3, 1)])
+    def test_unfinished_statuses_are_in_progress(
+        self, status: Status, completed: int | None, failed: int | None
+    ) -> None:
+        # Counts are irrelevant until the transform has finished.
+        assert transform_outcome(_transform(status, completed, failed)) == (
+            "in_progress"
+        )
+
+    @pytest.mark.parametrize(("completed", "failed"), [(0, 0), (2, 1)])
+    def test_canceled(self, completed: int, failed: int) -> None:
+        assert transform_outcome(_transform(Status.canceled, completed, failed)) == (
+            "canceled"
+        )
+
+    @pytest.mark.parametrize("status", [Status.fatal, Status.bad_dataset])
+    @pytest.mark.parametrize(("completed", "failed"), [(0, 0), (5, 0), (None, None)])
+    def test_fatal_and_bad_dataset_fail_whatever_the_counts(
+        self, status: Status, completed: int | None, failed: int | None
+    ) -> None:
+        assert transform_outcome(_transform(status, completed, failed)) == "failed"
+
+    @pytest.mark.parametrize(
+        ("completed", "failed", "expected"),
+        [
+            (10, 0, "succeeded"),
+            (0, 0, "succeeded"),
+            (None, None, "succeeded"),
+            (None, 0, "succeeded"),
+            (0, 1, "failed"),
+            (None, 1, "failed"),
+            (0, 7, "failed"),
+            (9, 1, "partially_failed"),
+            (1, 9, "partially_failed"),
+        ],
+    )
+    def test_complete_is_judged_by_the_file_counts(
+        self, completed: int | None, failed: int | None, expected: str
+    ) -> None:
+        assert transform_outcome(_transform(Status.complete, completed, failed)) == (
+            expected
+        )
+
+    @pytest.mark.parametrize("status", ["Weird", None, 42])
+    def test_unexpected_status_is_unknown_not_a_crash(self, status: Any) -> None:
+        assert transform_outcome(_transform(status, 0, 1)) == "unknown"

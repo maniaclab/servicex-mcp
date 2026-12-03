@@ -102,6 +102,31 @@ class TestServicexSubmitQuery:
         call_kwargs = mock_servicex_client.generic_query.call_args.kwargs
         assert call_kwargs["codegen"] == "atlasr22"
 
+    async def test_next_step_says_to_read_outcome_not_status(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        # ServiceX reports "Complete" even when every file failed, so the first
+        # thing an agent reads after submitting must point it at `outcome`.
+        mock_query = MagicMock()
+        mock_query.servicex.submit_transform = AsyncMock(return_value="req-123")
+        mock_servicex_client.generic_query.return_value = mock_query
+
+        fn = registered_tools["servicex_submit_query"]
+        result = await fn(
+            dataset="mc20_13TeV:mc20_13TeV.700320.deriv.DAOD_PHYS",
+            dataset_kind="rucio",
+            query="(call ResultTTree ...)",
+            codegen="atlasr22",
+            ctx=mock_ctx,
+        )
+        text = tool_text(result)
+        assert "`outcome`" in text
+        assert '"Complete"' in text
+
     async def test_rejects_unknown_dataset_kind(
         self,
         registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],

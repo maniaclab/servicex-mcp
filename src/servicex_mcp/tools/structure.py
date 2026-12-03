@@ -17,12 +17,14 @@ from servicex.python_dataset import PythonFunction
 from servicex_analysis_utils.file_peeking import open_delivered_file, run_query
 
 from servicex_mcp.tools._helpers import (
+    LOG_URL_HUMAN_ONLY,
     build_hints,
     check_write_allowed,
     classify_error,
     format_dict,
     format_list,
     get_servicex_client,
+    transform_outcome,
 )
 from servicex_mcp.tools.submit import DatasetKind, _build_dataset_identifier
 
@@ -34,8 +36,9 @@ if TYPE_CHECKING:
 _POLL_INTERVAL_SECONDS = 5.0
 _MAX_TIMEOUT_SECONDS = 300
 _MAX_LIMIT = 1000
-_FAILED_STATUSES = frozenset({Status.fatal, Status.canceled, Status.bad_dataset})
-_DONE_STATUSES = _FAILED_STATUSES | {Status.complete}
+# Outcomes after which polling is pointless; "unknown" keeps polling, since a
+# status this server does not recognise may be a stage of a running transform.
+_UNFINISHED_OUTCOMES = frozenset({"in_progress", "unknown"})
 # run_query stores the file's FileMetaData as a pseudo-tree of key -> value
 # strings alongside the real trees; it is reported separately, not as branches.
 _FILE_METADATA_KEY = "FileMetaData"
@@ -177,9 +180,14 @@ async def _wait_for_transform(
             message=status.status.value,
         )
         remaining = deadline - loop.time()
-        if status.status in _DONE_STATUSES or remaining <= 0:
+        if transform_outcome(status) not in _UNFINISHED_OUTCOMES or remaining <= 0:
             return status
         await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _log_url_note(request_id: str, status: TransformStatus) -> str:
+    """Tell the agent the log dashboard is for the user, with the ids to pass on."""
+    return f"{LOG_URL_HUMAN_ONLY} request_id: {request_id}; log_url: {status.log_url}"
 
 
 def _error(text: str) -> CallToolResult:
@@ -358,6 +366,7 @@ def register(mcp: MCPServer) -> None:
         except Exception as exc:  # noqa: BLE001
             return _with_resume_hint(classify_error(exc), request_id)
 
+        outcome = transform_outcome(status)
         if status.status == Status.bad_dataset:
             # ServiceX's Rucio DID finder rejects a whole container when any
             # of its files lacks a replica (e.g. a container still open in
@@ -367,22 +376,27 @@ def register(mcp: MCPServer) -> None:
             return _error(
                 f"Error: structure transform {request_id} ended with status "
                 f"{status.status.value!r}: ServiceX's dataset lookup found no "
-                "usable files.\n\n**Recovery:** Confirm the dataset name with "
+                f"usable files for {status.did}.\n\n**Recovery:** Confirm the "
+                "dataset name with "
                 "Rucio. A container that is still open, with files that have no "
                 "replica yet, is rejected as a whole even though only 1 file is "
                 "read: pass a complete dataset instead, such as one of the "
-                f"container's child datasets. Transform log: {status.log_url}"
+                f"container's child datasets. {_log_url_note(request_id, status)}"
             )
-        if status.status in _FAILED_STATUSES:
+        if outcome not in ("succeeded", "in_progress", "unknown"):
+            # "Complete" with every file failed has no output to read, so it
+            # is a failure here just like Fatal.
             return _error(
                 f"Error: structure transform {request_id} ended with status "
-                f"{status.status.value!r}.\n\n**Recovery:** Check the transform "
-                f"log at {status.log_url} and confirm the dataset name with "
-                "Rucio; use `servicex_list_code_generators` to confirm the "
-                "`python` codegen is deployed."
+                f"{status.status.value!r} and outcome {outcome!r}: "
+                f"{status.files_completed} of {status.files} files completed, "
+                f"{status.files_failed} failed.\n\n**Recovery:** Confirm the "
+                "dataset name with Rucio; use `servicex_list_code_generators` "
+                "to confirm the `python` codegen is deployed. "
+                f"{_log_url_note(request_id, status)}"
             )
 
-        if status.status != Status.complete:
+        if outcome != "succeeded":
             text = (
                 f"Structure transform is still {status.status.value} "
                 f"({status.files_completed}/{status.files} files)."
