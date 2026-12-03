@@ -277,6 +277,27 @@ def test_tool_call_line_never_carries_the_token_or_arguments(
     assert "broker-token" not in log_stream.getvalue()
 
 
+@pytest.mark.parametrize("client_logger", ["httpx", "httpx2", "httpcore"])
+def test_http_client_request_lines_are_not_logged_at_info(
+    client_logger: str,
+) -> None:
+    # servicex's download adapter fetches results from presigned storage URLs;
+    # httpx logs every request URL at INFO, query string (signature) included.
+    logger = logging.getLogger(client_logger)
+    original_level = logger.level
+    logger.setLevel(logging.NOTSET)
+    stream = io.StringIO()
+    try:
+        configure_json_logging("info", stream=stream)
+        logger.info('HTTP Request: GET https://s3/x?Signature=SECRET "HTTP/1.1 200 OK"')
+        logger.warning("client.warning")
+    finally:
+        logging.getLogger().handlers.clear()
+        logger.setLevel(original_level)
+    assert "SECRET" not in stream.getvalue()
+    assert "client.warning" in stream.getvalue()
+
+
 def test_the_real_app_writes_one_access_line_per_request_with_the_id(
     broker_app: Any, log_stream: io.StringIO
 ) -> None:

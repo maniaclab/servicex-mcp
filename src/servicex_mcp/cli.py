@@ -6,7 +6,10 @@ import argparse
 import logging
 import sys
 
-from servicex_mcp.observability import configure_json_logging
+from servicex_mcp.observability import (
+    configure_json_logging,
+    quiet_http_client_loggers,
+)
 from servicex_mcp.server import serve, serve_http
 
 
@@ -90,6 +93,7 @@ def main() -> None:
                 level=getattr(logging, args.log_level.upper()),
                 format="%(asctime)s %(levelname)s %(name)s: %(message)s",
             )
+            quiet_http_client_loggers()
             serve(
                 backend=args.backend,
                 config_path=args.config_path,
