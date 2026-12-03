@@ -167,7 +167,9 @@ def register(mcp: MCPServer) -> None:
             [
                 (
                     f"Use `servicex_get_transform_status` with "
-                    f"request_id={request_id!r} to check progress"
+                    f"request_id={request_id!r} to check progress; read its "
+                    '`outcome`, not its `status`: ServiceX reports "Complete" '
+                    "even when every file failed"
                 )
             ]
         )
