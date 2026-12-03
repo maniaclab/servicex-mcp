@@ -445,6 +445,67 @@ class TestServicexGetStructure:
         assert result.is_error is True
         assert "Recovery" in tool_text(result)
 
+    async def test_poll_failure_after_submit_keeps_the_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,  # noqa: ARG002
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=ConnectionError("connection reset")
+        )
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        text = tool_text(result)
+        assert "connection reset" in text
+        # The transform is already running: the caller needs its id to resume.
+        assert "request_id='req-123'" in text
+
+    async def test_download_failure_keeps_the_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        submitted_query: MagicMock,  # noqa: ARG002
+        monkeypatch: pytest.MonkeyPatch,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_status(Status.complete)
+        )
+        monkeypatch.setattr(
+            structure,
+            "_fetch_structure_json",
+            AsyncMock(side_effect=RuntimeError("Download of out.root failed")),
+        )
+        result = await registered_tools["servicex_get_structure"](
+            dataset="ns:name", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        text = tool_text(result)
+        assert "Download of out.root failed" in text
+        assert "request_id='req-123'" in text
+
+    async def test_resume_failure_keeps_the_request_id(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=ConnectionError("connection reset")
+        )
+        result = await registered_tools["servicex_get_structure"](
+            request_id="req-9", ctx=mock_ctx
+        )
+        assert result.is_error is True
+        assert "request_id='req-9'" in tool_text(result)
+
 
 class TestProgressReporting:
     async def test_reports_progress_once_per_poll(
