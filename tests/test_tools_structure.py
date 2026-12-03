@@ -133,6 +133,7 @@ class TestFetchStructureJson:
         adapter = MagicMock()
         result_file = MagicMock()
         result_file.filename = "out.root"
+        result_file.size = 4096
         adapter.list_bucket = AsyncMock(return_value=[result_file])
         adapter.download_file = AsyncMock(side_effect=lambda _name, d, **_: f"{d}/x")
         monkeypatch.setattr(
@@ -157,7 +158,13 @@ class TestFetchStructureJson:
         assert out == "{}"
         # servicex picks HTTP or MinIO download from the server's capabilities
         structure.get_download_adapter.assert_awaited_once_with(status, servicex)  # type: ignore[attr-defined]
-        assert adapter.download_file.await_args.args[0] == "out.root"
+        download_call = adapter.download_file.await_args
+        assert download_call is not None
+        assert download_call.args[0] == "out.root"
+        # Without expected_size, servicex sizes the file with a HEAD on the
+        # presigned URL; a GET-only signature answers 403, whose error-body
+        # Content-Length never matches the real file, so every download fails.
+        assert download_call.kwargs["expected_size"] == 4096
         assert opened[0][0] == "req-123"
 
     async def test_no_output_files_raises(self, adapter: MagicMock) -> None:

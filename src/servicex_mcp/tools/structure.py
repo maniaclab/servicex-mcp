@@ -89,8 +89,14 @@ async def _fetch_structure_json(
         msg = f"Transform {status.request_id} completed with no output files"
         raise RuntimeError(msg)
     with tempfile.TemporaryDirectory() as local_dir:
+        # expected_size skips servicex's HEAD request for the file size: the
+        # presigned URL is signed for GET only, so HEAD gets a 403 whose
+        # error-body Content-Length never matches the real file.
         path = await adapter.download_file(
-            files[0].filename, local_dir, shorten_filename=True
+            files[0].filename,
+            local_dir,
+            shorten_filename=True,
+            expected_size=files[0].size,
         )
         # uproot file reads are blocking; keep them off the event loop.
         structure_json: str | None = await asyncio.to_thread(
