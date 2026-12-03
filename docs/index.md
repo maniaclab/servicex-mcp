@@ -37,6 +37,12 @@ plan in the meantime.
 | `servicex_get_dataset`          | Get the full detail of one cached dataset by its dataset ID.                |
 | `servicex_delete_dataset`       | Delete a cached dataset record by its dataset ID.                           |
 
+ServiceX's `Complete` status means a transform finished, not that it succeeded:
+every file can have failed. `servicex_get_transform_status` and
+`servicex_list_transforms` therefore also return an `outcome` (`in_progress`,
+`succeeded`, `partially_failed`, `failed`, `canceled` or `unknown`) derived from
+the status and the file counts; read it instead of `status`.
+
 All write tools (`servicex_submit_query`, `servicex_cancel_transform`,
 `servicex_delete_transform`, `servicex_delete_dataset`) are disabled when the
 server is started with `--read-only`.
