@@ -106,13 +106,26 @@ async def _fetch_structure_json(
 
 
 async def _wait_for_transform(
-    client: ServiceXClient, request_id: str, timeout_seconds: int
+    client: ServiceXClient,
+    request_id: str,
+    timeout_seconds: int,
+    ctx: Context[Any, Any],
 ) -> TransformStatus:
-    """Poll until the transform finishes or ``timeout_seconds`` elapses."""
+    """Poll until the transform finishes or ``timeout_seconds`` elapses.
+
+    Progress is reported after every poll; the SDK drops it silently when the
+    client did not ask for progress notifications.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
     while True:
         status: TransformStatus = await client.get_transform_status_async(request_id)
+        await ctx.report_progress(
+            progress=status.files_completed,
+            # files is 0 until the lookup stage has counted the dataset's files
+            total=status.files or None,
+            message=status.status.value,
+        )
         remaining = deadline - loop.time()
         if status.status in _DONE_STATUSES or remaining <= 0:
             return status
@@ -247,7 +260,7 @@ def register(mcp: MCPServer) -> None:
                     result_format=ResultFormat.root_ttree,
                 )
                 request_id = await q.servicex.submit_transform(q.transform_request)
-            status = await _wait_for_transform(client, request_id, timeout_seconds)
+            status = await _wait_for_transform(client, request_id, timeout_seconds, ctx)
         except Exception as exc:  # noqa: BLE001
             return classify_error(exc)
 

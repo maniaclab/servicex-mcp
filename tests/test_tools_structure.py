@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import TYPE_CHECKING, Any, get_args
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from mcp.client import Client
@@ -56,6 +57,13 @@ def registered_tools() -> dict[str, ToolFn]:
 @pytest.fixture(autouse=True)
 def no_poll_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(structure, "_POLL_INTERVAL_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def async_progress(mock_ctx: MagicMock, mock_ctx_readonly: MagicMock) -> None:
+    """Make ``ctx.report_progress`` awaitable on the shared MagicMock contexts."""
+    mock_ctx.report_progress = AsyncMock()
+    mock_ctx_readonly.report_progress = AsyncMock()
 
 
 @pytest.fixture
@@ -429,3 +437,77 @@ class TestServicexGetStructure:
         )
         assert result.is_error is True
         assert "Recovery" in tool_text(result)
+
+
+class TestProgressReporting:
+    async def test_reports_progress_once_per_poll(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=[
+                _status(Status.running, files=4, files_completed=1),
+                _status(Status.running, files=4, files_completed=3),
+                _status(Status.complete, files=4, files_completed=4),
+            ]
+        )
+        await registered_tools["servicex_get_structure"](
+            request_id="req-123", ctx=mock_ctx
+        )
+        assert mock_ctx.report_progress.await_args_list == [
+            call(progress=1, total=4, message="Running"),
+            call(progress=3, total=4, message="Running"),
+            call(progress=4, total=4, message="Complete"),
+        ]
+
+    async def test_total_is_none_before_file_count_is_known(
+        self,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            side_effect=[
+                _status(Status.running, files=0, files_completed=0),
+                _status(Status.complete, files=1, files_completed=1),
+            ]
+        )
+        await registered_tools["servicex_get_structure"](
+            request_id="req-123", ctx=mock_ctx
+        )
+        assert mock_ctx.report_progress.await_args_list[0] == call(
+            progress=0, total=None, message="Running"
+        )
+
+    async def test_cancellation_while_sleeping_stops_promptly(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        registered_tools: dict[str, ToolFn],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        fetch_structure: AsyncMock,
+    ) -> None:
+        monkeypatch.setattr(structure, "_POLL_INTERVAL_SECONDS", 10.0)
+        polled = asyncio.Event()
+
+        async def _poll(_request_id: str) -> MagicMock:
+            polled.set()
+            return _status(Status.running)
+
+        mock_servicex_client.get_transform_status_async = AsyncMock(side_effect=_poll)
+        task = asyncio.ensure_future(
+            registered_tools["servicex_get_structure"](
+                request_id="req-123", ctx=mock_ctx
+            )
+        )
+        await polled.wait()
+        await asyncio.sleep(0)  # let the task reach its between-poll sleep
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        mock_servicex_client.get_transform_status_async.assert_awaited_once()
+        fetch_structure.assert_not_awaited()
