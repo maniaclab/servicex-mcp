@@ -103,6 +103,15 @@ class TestServicexGetStructureSchema:
     def test_offset_has_a_minimum_in_the_schema(self) -> None:
         assert self._properties()["offset"]["minimum"] == 0
 
+    @pytest.mark.parametrize("name", ["timeout_seconds", "limit"])
+    def test_bounded_arguments_state_their_range_in_the_description(
+        self, name: str
+    ) -> None:
+        # Not every client shows minimum/maximum to the model; the description
+        # always reaches it, so the range must be there too and match.
+        prop = self._properties()[name]
+        assert f"{prop['minimum']} to {prop['maximum']}" in prop["description"]
+
     def test_dataset_kind_description_names_every_kind(self) -> None:
         prop = self._properties()["dataset_kind"]
         for kind in get_args(DatasetKind):

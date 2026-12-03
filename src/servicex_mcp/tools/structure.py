@@ -213,7 +213,8 @@ def register(mcp: MCPServer) -> None:
             int,
             Field(
                 description=(
-                    "Seconds to wait for the transform. If it is not finished "
+                    f"Seconds to wait for the transform (0 to "
+                    f"{_MAX_TIMEOUT_SECONDS}). If it is not finished "
                     "by then, the result has `complete=false` and the "
                     "`request_id` to pass back later."
                 ),
@@ -233,7 +234,10 @@ def register(mcp: MCPServer) -> None:
         limit: Annotated[
             int,
             Field(
-                description="Maximum number of branches to return per page.",
+                description=(
+                    "Maximum number of branches to return per page "
+                    f"(1 to {_MAX_LIMIT})."
+                ),
                 ge=1,
                 le=_MAX_LIMIT,
             ),
