@@ -26,6 +26,8 @@ _TRANSFORM_KEYS = [
     "request_id",
     "title",
     "status",
+    "did",
+    "did_id",
     "files",
     "files_completed",
     "files_failed",
@@ -35,11 +37,29 @@ _TRANSFORM_KEYS = [
 ]
 
 
-def _transform_to_dict(t: TransformStatus) -> dict[str, Any]:
+# A query selection can run to many kilobytes; a list of up to _MAX_LIMIT
+# transforms would flood the client's context, so the list view cuts it here.
+# `servicex_get_transform_status` returns it in full.
+_SELECTION_LIST_MAX_CHARS = 200
+
+
+def _transform_to_dict(
+    t: TransformStatus, max_selection_chars: int | None = None
+) -> dict[str, Any]:
+    # An explicit allowlist: TransformStatus also carries MinIO credentials
+    # (minio_access_key, minio_secret_key, ...) that must never reach a client.
+    selection = t.selection
+    if max_selection_chars is not None and len(selection) > max_selection_chars:
+        selection = selection[:max_selection_chars] + "..."
     return {
         "request_id": t.request_id,
         "title": t.title,
         "status": t.status.value,
+        "did": t.did,
+        "did_id": t.did_id,
+        "result_format": t.result_format.value,
+        "image": t.image,
+        "selection": selection,
         "files": t.files,
         "files_completed": t.files_completed,
         "files_failed": t.files_failed,
@@ -56,6 +76,11 @@ class TransformInfo(BaseModel):
     request_id: str
     title: str | None
     status: str
+    did: str
+    did_id: int
+    result_format: str
+    image: str
+    selection: str
     files: int | None
     files_completed: int | None
     files_failed: int | None
@@ -128,8 +153,11 @@ def register(mcp: MCPServer) -> None:
     ) -> Annotated[CallToolResult, ServicexListTransformsResult]:
         """List transforms you have submitted to this ServiceX instance.
 
-        Shows status, file completion counts, and timing for each transform.
-        Use `servicex_get_transform_status` for full detail on one transform.
+        Shows status, dataset (`did`), file completion counts, and timing for
+        each transform. The submitted query (`selection`) is truncated; use
+        `servicex_get_transform_status` for full detail on one transform. A
+        transform's `did_id` can be passed to `servicex_get_dataset` for the
+        dataset's file counts and lookup status.
         """
         try:
             client = get_servicex_client(ctx)
@@ -145,7 +173,9 @@ def register(mcp: MCPServer) -> None:
                 structured_content=payload.model_dump(mode="json"),
             )
         rows, footer = paginate_iter(
-            (_transform_to_dict(t) for t in transforms), limit, offset
+            (_transform_to_dict(t, _SELECTION_LIST_MAX_CHARS) for t in transforms),
+            limit,
+            offset,
         )
         hints = build_hints(
             ["Use `servicex_get_transform_status` with a request_id for full detail"]
@@ -182,7 +212,10 @@ def register(mcp: MCPServer) -> None:
     ) -> Annotated[CallToolResult, TransformInfo]:
         """Get the full status of one transform by its request ID.
 
-        Includes a log_url for debugging once the transform completes.
+        Includes the dataset (`did`), the full submitted query (`selection`),
+        and a log_url for debugging once the transform completes. The `did_id`
+        can be passed to `servicex_get_dataset` for the dataset's file counts
+        and lookup status.
         """
         try:
             client = get_servicex_client(ctx)

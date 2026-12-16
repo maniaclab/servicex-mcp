@@ -49,6 +49,7 @@ def _status(value: Status, **kwargs: Any) -> MagicMock:
     status.files_completed = kwargs.get("files_completed", 0)
     status.files_failed = kwargs.get("files_failed", 0)
     status.log_url = kwargs.get("log_url")
+    status.did = kwargs.get("did", "rucio://ns:name")
     return status
 
 
@@ -498,12 +499,15 @@ class TestServicexGetStructure:
         # ServiceX's Rucio DID finder rejects a container with any file
         # lacking a replica (an open container), even when 1 file is asked for.
         mock_servicex_client.get_transform_status_async = AsyncMock(
-            return_value=_status(Status.bad_dataset, files=0)
+            return_value=_status(
+                Status.bad_dataset, files=0, did="rucio://mc20_13TeV:open.container"
+            )
         )
         result = await registered_tools["servicex_get_structure"](
             request_id="req-123", ctx=mock_ctx
         )
         text = tool_text(result)
+        assert "rucio://mc20_13TeV:open.container" in text
         assert "codegen" not in text
         assert "complete dataset" in text
         assert "child dataset" in text

@@ -13,7 +13,7 @@ from mcp.client import Client
 from mcp.server.mcpserver import MCPServer
 from servicex.models import TransformStatus
 
-from servicex_mcp.tools.transforms import register
+from servicex_mcp.tools.transforms import _SELECTION_LIST_MAX_CHARS, register
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -88,6 +88,32 @@ def _make_transform_status(**overrides: object) -> TransformStatus:
     return TransformStatus(**fields)
 
 
+_MINIO_FIELDS = (
+    "minio_access_key",
+    "minio_secret_key",
+    "minio_endpoint",
+    "minio_secured",
+)
+# Sentinel values, so a leak is caught by value as well as by field name.
+_MINIO_VALUES: dict[str, object] = {
+    "minio-access-key": "SENTINEL-ACCESS-KEY",
+    "minio-secret-key": "SENTINEL-SECRET-KEY",
+    "minio-endpoint": "sentinel-minio.example.org:9000",
+    "minio-secured": True,
+}
+
+
+def _assert_no_minio(result: CallToolResult, text: str) -> None:
+    """Assert no MinIO credential field name or value is in either output."""
+    assert result.structured_content is not None
+    rendered = text + str(result.structured_content)
+    for field in _MINIO_FIELDS:
+        assert field not in rendered
+    for key, value in _MINIO_VALUES.items():
+        if isinstance(value, str):
+            assert value not in rendered, key
+
+
 class TestServicexListTransforms:
     def test_schema_bounds_paging_arguments(self) -> None:
         mcp = MCPServer("test")
@@ -147,6 +173,57 @@ class TestServicexListTransforms:
         assert result.structured_content is not None
         assert result.structured_content["transforms"][0]["request_id"] == "req-1"
         assert result.structured_content["truncated"] is False
+
+    async def test_includes_did_and_truncates_selection(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        long_selection = "x" * (_SELECTION_LIST_MAX_CHARS + 500)
+        mock_servicex_client.get_transforms_async = AsyncMock(
+            return_value=[_make_transform_status(selection=long_selection)]
+        )
+        fn = registered_tools["servicex_list_transforms"]
+        result = await fn(ctx=mock_ctx)
+        assert "rucio://mc20_13TeV:mc20_13TeV.700320" in tool_text(result)
+        assert result.structured_content is not None
+        row = result.structured_content["transforms"][0]
+        assert row["did"] == "rucio://mc20_13TeV:mc20_13TeV.700320"
+        assert row["did_id"] == 1
+        assert row["result_format"] == "parquet"
+        assert row["image"] == "sslhep/servicex_func_adl_uproot_transformer:v1"
+        assert row["selection"].startswith("x" * _SELECTION_LIST_MAX_CHARS)
+        assert len(row["selection"]) < len(long_selection)
+        assert long_selection not in tool_text(result)
+
+    async def test_leaves_short_selection_untouched(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+    ) -> None:
+        mock_servicex_client.get_transforms_async = AsyncMock(
+            return_value=[_make_transform_status()]
+        )
+        result = await registered_tools["servicex_list_transforms"](ctx=mock_ctx)
+        assert result.structured_content is not None
+        row = result.structured_content["transforms"][0]
+        assert row["selection"] == "(call ResultTTree)"
+
+    async def test_omits_minio_credentials(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transforms_async = AsyncMock(
+            return_value=[_make_transform_status(**_MINIO_VALUES)]
+        )
+        result = await registered_tools["servicex_list_transforms"](ctx=mock_ctx)
+        _assert_no_minio(result, tool_text(result))
 
     async def test_empty_list_returns_message(
         self,
@@ -229,6 +306,53 @@ class TestServicexGetTransformStatus:
         assert result.structured_content is not None
         assert result.structured_content["request_id"] == "req-42"
         assert result.structured_content["log_url"] == "http://log"
+
+    async def test_returns_did_and_full_selection(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        long_selection = "x" * (_SELECTION_LIST_MAX_CHARS + 500)
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(selection=long_selection)
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        result = await fn(transform_id="req-1", ctx=mock_ctx)
+        assert "rucio://mc20_13TeV:mc20_13TeV.700320" in tool_text(result)
+        assert result.structured_content is not None
+        assert result.structured_content["did"] == (
+            "rucio://mc20_13TeV:mc20_13TeV.700320"
+        )
+        assert result.structured_content["did_id"] == 1
+        assert result.structured_content["result_format"] == "parquet"
+        assert result.structured_content["selection"] == long_selection
+
+    async def test_omits_minio_credentials(
+        self,
+        registered_tools: dict[str, Callable[..., Awaitable[CallToolResult]]],
+        mock_ctx: MagicMock,
+        mock_servicex_client: MagicMock,
+        tool_text: Callable[[CallToolResult], str],
+    ) -> None:
+        mock_servicex_client.get_transform_status_async = AsyncMock(
+            return_value=_make_transform_status(**_MINIO_VALUES)
+        )
+        fn = registered_tools["servicex_get_transform_status"]
+        result = await fn(transform_id="req-1", ctx=mock_ctx)
+        _assert_no_minio(result, tool_text(result))
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["servicex_list_transforms", "servicex_get_transform_status"],
+    )
+    def test_docstrings_point_did_id_at_get_dataset(self, tool_name: str) -> None:
+        mcp = MCPServer("test")
+        register(mcp)
+        (tool,) = (t for t in mcp._tool_manager.list_tools() if t.name == tool_name)
+        assert "did_id" in tool.description
+        assert "servicex_get_dataset" in tool.description
 
     async def test_returns_error_when_not_found(
         self,
