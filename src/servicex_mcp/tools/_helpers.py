@@ -3,12 +3,63 @@
 from __future__ import annotations
 
 import itertools
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from mcp.types import CallToolResult, TextContent
+from servicex.models import Status
 
 if TYPE_CHECKING:
+    from servicex.models import TransformStatus
     from servicex.servicex_client import ServiceXClient
+
+TransformOutcome = Literal[
+    "in_progress", "succeeded", "partially_failed", "failed", "canceled", "unknown"
+]
+
+
+_IN_PROGRESS_STATUSES = frozenset(
+    {Status.submitted, Status.looking, Status.pending, Status.running}
+)
+
+# The per-file error of a failed transform is only in the deployment's log
+# dashboard, which an agent cannot open (it needs an interactive login).
+LOG_URL_HUMAN_ONLY = (
+    "The per-file error is only in the log dashboard (`log_url`), which needs "
+    "a human with a browser login; give the user the request_id and log_url "
+    "rather than trying to open it."
+)
+
+
+def transform_outcome(status: TransformStatus) -> TransformOutcome:
+    """Say whether a transform worked, which ServiceX's ``status`` does not.
+
+    ServiceX's ``Complete`` means the transform finished, not that it
+    succeeded: every file can have failed. The outcome combines the status
+    with the file counts.
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> done = SimpleNamespace(status=Status.complete, files_completed=0,
+        ...                        files_failed=1)
+        >>> transform_outcome(done)
+        'failed'
+    """
+    state = status.status
+    if state in _IN_PROGRESS_STATUSES:
+        return "in_progress"
+    if state == Status.canceled:
+        return "canceled"
+    if state in (Status.fatal, Status.bad_dataset):
+        return "failed"
+    if state == Status.complete:
+        # The counts are None until ServiceX has reported them; a missing count
+        # is no evidence of a failure or of a success, so it reads as 0.
+        completed = status.files_completed or 0
+        failed = status.files_failed or 0
+        if failed == 0:
+            return "succeeded"
+        return "failed" if completed == 0 else "partially_failed"
+    return "unknown"
 
 
 def human_bytes(n: float | None) -> str:
@@ -134,8 +185,10 @@ def classify_error(exc: Exception) -> CallToolResult:
     elif "not found" in msg_lower:
         guidance = (
             "The requested resource does not exist. "
-            "Use `servicex_list_transforms` or `servicex_list_datasets` "
-            "to find valid IDs."
+            "A transform's request_id is the one returned by "
+            "`servicex_submit_query` or `servicex_get_structure` (or listed by "
+            "`servicex_list_transforms`, where available); a dataset's ID is "
+            "listed by `servicex_list_datasets`."
         )
     elif "invalid transform request" in msg_lower:
         guidance = (

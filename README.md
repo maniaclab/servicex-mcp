@@ -50,6 +50,12 @@ rotation. A successful probe writes no access-log line; a failing one does.
 | `servicex_delete_transform`     | Delete a transform record (and its cache entry) by request ID         | destructive |
 | `servicex_delete_dataset`       | Delete a cached dataset record by its dataset ID                      | destructive |
 
+ServiceX's `Complete` status means a transform finished, not that it succeeded:
+every file can have failed. `servicex_get_transform_status` and
+`servicex_list_transforms` therefore also return an `outcome` (`in_progress`,
+`succeeded`, `partially_failed`, `failed`, `canceled` or `unknown`) derived from
+the status and the file counts; read it instead of `status`.
+
 The six read-only tools query the external ServiceX server
 (`read_only_hint=true`, `open_world_hint=true` in their MCP tool annotations).
 `servicex_submit_query` mutates ServiceX state but never deletes anything
