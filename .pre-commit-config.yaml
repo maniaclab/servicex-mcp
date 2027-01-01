@@ -54,6 +54,8 @@ repos:
           - mcp==2.2.0
           - httpx2
           - af-credentials==0.3.1
+          # rpds-py 2026.12+ ships PEP 695 stubs that mypy rejects under python_version 3.11
+          - rpds-py<2026.12
 
   - repo: https://github.com/codespell-project/codespell
     rev: "57b21406f092110c18776e39b0bda50d37c945c8" # frozen: v2.4.3
